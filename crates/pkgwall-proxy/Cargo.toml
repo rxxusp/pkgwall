@@ -1,0 +1,29 @@
+[package]
+name = "pkgwall-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Bounded-memory streaming HTTP proxy, single-flight cache coalescing, and air-gapped enforcement"
+
+[dependencies]
+pkgwall-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+http.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+pkgwall-meta.workspace = true
+pkgwall-storage.workspace = true
+tempfile.workspace = true

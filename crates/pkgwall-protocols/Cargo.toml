@@ -1,0 +1,37 @@
+[package]
+name = "pkgwall-protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Protocol adapters for OCI/Docker Registry v2, npm, PyPI, Cargo sparse index, and Maven 2"
+
+[dependencies]
+pkgwall-core.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+md-5.workspace = true
+percent-encoding.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+pkgwall-firewall.workspace = true
+pkgwall-meta.workspace = true
+pkgwall-proxy.workspace = true
+pkgwall-storage.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+tower.workspace = true

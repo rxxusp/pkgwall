@@ -1,0 +1,18 @@
+[package]
+name = "pkgwall-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Live ratatui terminal dashboard for pkgwall"
+
+[dependencies]
+pkgwall-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

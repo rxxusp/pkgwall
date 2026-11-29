@@ -1,0 +1,98 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pkgwall-core",
+    "crates/pkgwall-storage",
+    "crates/pkgwall-meta",
+    "crates/pkgwall-firewall",
+    "crates/pkgwall-proxy",
+    "crates/pkgwall-protocols",
+    "crates/pkgwall-server",
+    "crates/pkgwall-tui",
+    "crates/pkgwall-cli",
+    "crates/pkgwall-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Graham Richards"]
+
+[workspace.dependencies]
+pkgwall-core = { path = "crates/pkgwall-core" }
+pkgwall-storage = { path = "crates/pkgwall-storage" }
+pkgwall-meta = { path = "crates/pkgwall-meta" }
+pkgwall-firewall = { path = "crates/pkgwall-firewall" }
+pkgwall-proxy = { path = "crates/pkgwall-proxy" }
+pkgwall-protocols = { path = "crates/pkgwall-protocols" }
+pkgwall-server = { path = "crates/pkgwall-server" }
+pkgwall-tui = { path = "crates/pkgwall-tui" }
+
+# Async & HTTP
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "signal", "sync", "time", "process"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+async-trait = "0.1"
+bytes = "1.9"
+http = "1.2"
+axum = { version = "0.8", features = ["tokio", "http1", "http2", "json", "query", "matched-path"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "limit"] }
+hyper = { version = "1.5", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2.2"
+url = "2.5"
+percent-encoding = "2.3"
+
+# Serialization & Config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+quick-xml = { version = "0.37", features = ["serialize"] }
+
+# Storage & Metadata
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+deadpool-postgres = "0.14"
+flate2 = "1.0"
+tar = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+tempfile = "3.15"
+
+# Cryptography, Provenance, Auth & Policy
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+jsonwebtoken = "9.3"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem"] }
+x509-parser = "0.16"
+spdx = "0.10"
+semver = "1.0"
+glob-match = "0.2"
+
+# CLI, TUI, Logging & Utilities
+clap = { version = "4.5", features = ["derive", "env"] }
+ratatui = "0.29"
+crossterm = "0.28"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+thiserror = "2.0"
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+dashmap = "6.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

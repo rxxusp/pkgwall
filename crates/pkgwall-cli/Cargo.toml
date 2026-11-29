@@ -1,0 +1,33 @@
+[package]
+name = "pkgwall-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "pkgwall CLI binary"
+
+[[bin]]
+name = "pkgwall"
+path = "src/main.rs"
+
+[dependencies]
+pkgwall-core.workspace = true
+pkgwall-firewall.workspace = true
+pkgwall-meta.workspace = true
+pkgwall-protocols.workspace = true
+pkgwall-proxy.workspace = true
+pkgwall-server.workspace = true
+pkgwall-storage.workspace = true
+pkgwall-tui.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

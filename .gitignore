@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+.pkgwall-data/
+pkgwall-data/
+*.tar.gz
+*.sarif
+.env
