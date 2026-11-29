@@ -643,12 +643,16 @@ fn extract_osv_zip_bytes(bytes: &[u8], source_name: &str) -> Result<Vec<Advisory
         let mut file = archive
             .by_index(i)
             .map_err(|e| PkgwallError::Metadata(format!("failed reading zip entry {i}: {e}")))?;
-        if file.is_dir() || !file.name().ends_with(".json") {
+        let entry_name = file
+            .name()
+            .map_err(|e| PkgwallError::Metadata(format!("invalid zip entry name {i}: {e}")))?
+            .into_owned();
+        if file.is_dir() || !entry_name.ends_with(".json") {
             continue;
         }
         let mut buf = Vec::with_capacity(file.size() as usize);
         file.read_to_end(&mut buf).map_err(|e| {
-            PkgwallError::Metadata(format!("failed reading zip entry {}: {e}", file.name()))
+            PkgwallError::Metadata(format!("failed reading zip entry {entry_name}: {e}"))
         })?;
         records.extend(parse_osv_payload(&buf, source_name)?);
     }

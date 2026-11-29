@@ -5,12 +5,11 @@ use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use pkgwall_core::{PkgwallConfig, PkgwallError, Result, TlsConfig};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
-use std::fs::File;
 use std::future::Future;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -24,13 +23,13 @@ use crate::{build_router, ServerState};
 pub fn build_tls_server_config(tls: &TlsConfig) -> Result<Arc<ServerConfig>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let cert_file = File::open(&tls.cert_path).map_err(|e| {
-        PkgwallError::Config(format!(
-            "failed to open TLS certificate {}: {e}",
-            tls.cert_path.display()
-        ))
-    })?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.cert_path)
+        .map_err(|e| {
+            PkgwallError::Config(format!(
+                "failed to open TLS certificate {}: {e}",
+                tls.cert_path.display()
+            ))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| {
             PkgwallError::Config(format!(
@@ -45,42 +44,28 @@ pub fn build_tls_server_config(tls: &TlsConfig) -> Result<Arc<ServerConfig>> {
         )));
     }
 
-    let key_file = File::open(&tls.key_path).map_err(|e| {
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|e| {
         PkgwallError::Config(format!(
-            "failed to open TLS private key {}: {e}",
+            "failed to load TLS private key {}: {e}",
             tls.key_path.display()
         ))
     })?;
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .map_err(|e| {
-            PkgwallError::Config(format!(
-                "failed to parse TLS private key {}: {e}",
-                tls.key_path.display()
-            ))
-        })?
-        .ok_or_else(|| {
-            PkgwallError::Config(format!(
-                "no private key found in {}",
-                tls.key_path.display()
-            ))
-        })?;
 
     let mut server_config = if let Some(ref client_ca_path) = tls.client_ca_path {
-        let ca_file = File::open(client_ca_path).map_err(|e| {
-            PkgwallError::Config(format!(
-                "failed to open client CA bundle {}: {e}",
-                client_ca_path.display()
-            ))
-        })?;
-        let ca_certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(ca_file))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    PkgwallError::Config(format!(
-                        "failed to parse client CA bundle {}: {e}",
-                        client_ca_path.display()
-                    ))
-                })?;
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(client_ca_path)
+            .map_err(|e| {
+                PkgwallError::Config(format!(
+                    "failed to open client CA bundle {}: {e}",
+                    client_ca_path.display()
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| {
+                PkgwallError::Config(format!(
+                    "failed to parse client CA bundle {}: {e}",
+                    client_ca_path.display()
+                ))
+            })?;
         let mut root_store = RootCertStore::empty();
         for cert in ca_certs {
             root_store

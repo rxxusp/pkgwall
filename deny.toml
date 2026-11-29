@@ -21,7 +21,10 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "workspace"
 yanked = "warn"
-ignore = []
+ignore = [
+    # Informational notice: chrono is used transitively by rusqlite/tokio-postgres
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
@@ -53,6 +56,7 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"

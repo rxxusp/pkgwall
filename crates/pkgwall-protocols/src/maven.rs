@@ -493,7 +493,7 @@ fn parse_maven_metadata(xml_bytes: &[u8]) -> Result<ParsedMavenMetadata, Pkgwall
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 stack.push(name);
                 current_text.clear();
             }
@@ -501,19 +501,11 @@ fn parse_maven_metadata(xml_bytes: &[u8]) -> Result<ParsedMavenMetadata, Pkgwall
                 // Empty self-closing elements have no text content to collect.
             }
             Ok(Event::Text(e)) => {
-                let text = e.unescape().map_err(|err| PkgwallError::Upstream {
-                    status: 502,
-                    message: format!("invalid XML text in maven-metadata.xml: {err}"),
-                })?;
+                let text = e.xml_content(quick_xml::XmlVersion::default());
                 current_text.push_str(&text);
             }
             Ok(Event::CData(e)) => {
-                let text =
-                    std::str::from_utf8(e.as_ref()).map_err(|err| PkgwallError::Upstream {
-                        status: 502,
-                        message: format!("invalid UTF-8 CDATA in maven-metadata.xml: {err}"),
-                    })?;
-                current_text.push_str(text);
+                current_text.push_str(e.as_ref());
             }
             Ok(Event::End(_)) => {
                 let val = current_text.trim().to_string();
@@ -649,7 +641,7 @@ fn rewrite_maven_metadata_xml(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 stack.push(name);
                 let path: Vec<&str> = stack.iter().map(String::as_str).collect();
                 match path.as_slice() {
@@ -671,10 +663,7 @@ fn rewrite_maven_metadata_xml(
             }
             Ok(Event::Text(e)) => {
                 if let Some((_, ref mut text_buf)) = capturing {
-                    let t = e.unescape().map_err(|err| PkgwallError::Upstream {
-                        status: 502,
-                        message: format!("invalid XML text: {err}"),
-                    })?;
+                    let t = e.xml_content(quick_xml::XmlVersion::default());
                     text_buf.push_str(&t);
                 } else {
                     writer
@@ -684,12 +673,7 @@ fn rewrite_maven_metadata_xml(
             }
             Ok(Event::CData(e)) => {
                 if let Some((_, ref mut text_buf)) = capturing {
-                    let t =
-                        std::str::from_utf8(e.as_ref()).map_err(|err| PkgwallError::Upstream {
-                            status: 502,
-                            message: format!("invalid UTF-8 CDATA: {err}"),
-                        })?;
-                    text_buf.push_str(t);
+                    text_buf.push_str(e.as_ref());
                 } else {
                     writer
                         .write_event(Event::CData(e.into_owned()))

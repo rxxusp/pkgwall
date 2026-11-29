@@ -886,19 +886,17 @@ async fn e2e_pypi_simple() {
     let cfg_path = tmp.path().join("pkgwall.toml");
     let db_path = tmp.path().join("pkgwall.db");
     let blobs_dir = tmp.path().join("blobs");
-    let cfg_toml = format!(
-        r#"[storage]
-backend = "local"
-root = "{}"
-
-[metadata]
-backend = "sqlite"
-path = "{}"
-"#,
-        blobs_dir.display(),
-        db_path.display()
-    );
-    std::fs::write(&cfg_path, cfg_toml).unwrap();
+    let sync_cfg = PkgwallConfig {
+        storage: pkgwall_core::StorageConfig::Local {
+            root: blobs_dir,
+            max_size_bytes: None,
+        },
+        metadata: pkgwall_core::MetadataConfig::Sqlite {
+            path: db_path.clone(),
+        },
+        ..Default::default()
+    };
+    std::fs::write(&cfg_path, sync_cfg.to_toml_string().unwrap()).unwrap();
 
     let sync_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
         .args(["feed", "sync", "--config"])

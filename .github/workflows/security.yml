@@ -10,23 +10,15 @@ on:
 
 permissions:
   contents: read
+  checks: write
   security-events: write
 
 jobs:
-  audit:
-    name: RustSec Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
   deny:
-    name: License & Supply-Chain Policy (cargo-deny)
+    name: Advisories, Licenses & Supply-Chain Policy (cargo-deny)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
