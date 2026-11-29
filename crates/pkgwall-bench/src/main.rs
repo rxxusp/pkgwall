@@ -224,7 +224,28 @@ fn read_process_rss_bytes(pid: u32) -> Result<u64> {
         bail!("VmRSS not found in /proc/{pid}/status");
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-Process -Id {pid}).WorkingSet64"),
+            ])
+            .output()
+            .context("failed to execute powershell for RSS measurement")?;
+        if !output.status.success() {
+            bail!("powershell exited with {}", output.status);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let bytes: u64 = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("failed to parse WorkingSet64 output: {:?}", raw.trim()))?;
+        Ok(bytes)
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
     {
         let output = Command::new("ps")
             .args(["-o", "rss=", "-p", &pid.to_string()])
@@ -254,15 +275,18 @@ fn resolve_pkgwall_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
         bail!("specified --pkgwall-bin does not exist: {}", p.display());
     }
 
+    let bin_name = format!("pkgwall{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("pkgwall"));
+            candidates.push(dir.join(&bin_name));
         }
     }
-    candidates.push(PathBuf::from("target/release/pkgwall"));
+    candidates.push(PathBuf::from("target/release").join(&bin_name));
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let p = Path::new(&manifest_dir).join("../../target/release/pkgwall");
+        let p = Path::new(&manifest_dir)
+            .join("../../target/release")
+            .join(&bin_name);
         candidates.push(p);
     }
 

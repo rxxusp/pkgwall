@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you reference pkgwall in research, talks, or documentation, please cite it as below."
+title: "pkgwall: Lightweight Universal Artifact Cache & Supply-Chain Firewall"
+version: 0.1.0
+date-released: 2026-11-28
+license: Apache-2.0
+repository-code: "https://github.com/rxxusp/pkgwall"
+authors:
+  - family-names: "Richards"
+    given-names: "Graham"
+keywords:
+  - artifact-registry
+  - supply-chain-security
+  - rust
+  - oci
+  - npm
+  - pypi
+  - cargo
+  - maven
+  - sigstore
+  - air-gapped

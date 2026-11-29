@@ -1,4 +1,4 @@
-name: Security & License Checks
+name: Security
 
 on:
   push:
@@ -8,9 +8,13 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
+permissions:
+  contents: read
+  security-events: write
+
 jobs:
-  cargo-audit:
-    name: Cargo Audit
+  audit:
+    name: RustSec Audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,19 +22,11 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-  cargo-deny:
-    name: Cargo Deny & Apache-2.0 License Check
+  deny:
+    name: License & Supply-Chain Policy (cargo-deny)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories licenses bans sources
-          arguments: --all-features
-        continue-on-error: true
-
-      - name: Verify Apache-2.0 License Headers & Metadata
-        run: |
-          grep -q 'license = "Apache-2.0"' Cargo.toml
-          test -f LICENSE
-          grep -q "Apache License" LICENSE
+          command: check licenses bans sources

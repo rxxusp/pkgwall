@@ -21,7 +21,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 
 LABEL org.opencontainers.image.title="pkgwall" \
       org.opencontainers.image.description="Unified enterprise package proxy, cache, and supply-chain firewall for OCI, npm, PyPI, Cargo, and Maven" \
-      org.opencontainers.image.source="https://github.com/pkgwall/pkgwall" \
+      org.opencontainers.image.source="https://github.com/rxxusp/pkgwall" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="0.1.0"
 

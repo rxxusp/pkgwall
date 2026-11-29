@@ -3,83 +3,186 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (dry run when dispatched manually)"
+        required: false
+        default: "v0.1.0"
 
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/rxxusp/pkgwall
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-binaries:
-    name: Build Release Binary (${{ matrix.target }})
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            ext: tar.gz
+            bin: pkgwall
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            ext: tar.gz
+            bin: pkgwall
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            ext: tar.gz
+            bin: pkgwall
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            ext: tar.gz
+            bin: pkgwall
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            ext: tar.gz
+            bin: pkgwall
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            ext: tar.gz
+            bin: pkgwall
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: zip
+            bin: pkgwall.exe
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            ext: zip
+            bin: pkgwall.exe
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust target
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation linker for aarch64 Linux
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux musl tools
+        if: runner.os == 'Linux' && contains(matrix.target, 'musl')
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          sudo apt-get install -y musl-tools musl-dev cmake
 
-      - name: Build pkgwall
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin pkgwall
-
-      - name: Package artifact
+      - name: Build release binary
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          tar -czf pkgwall-${{ github.ref_name }}-${{ matrix.target }}.tar.gz \
-            -C target/${{ matrix.target }}/release pkgwall
+          cargo build --release --locked --target ${{ matrix.target }} --bin pkgwall
 
-      - name: Upload release asset
-        uses: softprops/action-gh-release@v2
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/pkgwall-${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/pkgwall-${{ matrix.target }}/
+          cp LICENSE NOTICE README.md dist/pkgwall-${{ matrix.target }}/
+          tar -C dist -czf dist/pkgwall-${{ matrix.target }}.tar.gz pkgwall-${{ matrix.target }}
+          rm -rf dist/pkgwall-${{ matrix.target }}
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/pkgwall-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
+          Copy-Item LICENSE, NOTICE, README.md "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "dist/pkgwall-${{ matrix.target }}.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Generate SLSA build provenance attestation
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v2
         with:
-          files: pkgwall-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          subject-path: "dist/pkgwall-${{ matrix.target }}.${{ matrix.ext }}"
 
-  container-image:
-    name: Multi-Arch Container Build & Push
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkgwall-${{ matrix.target }}
+          path: dist/pkgwall-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - name: Download all binary archives
+        uses: actions/download-artifact@v4
         with:
-          registry: ghcr.io
+          path: release-assets
+          merge-multiple: true
+
+      - name: Copy cross-platform installers and compute SHA256SUMS.txt
+        run: |
+          cp scripts/install.sh release-assets/install.sh
+          cp scripts/install.ps1 release-assets/install.ps1
+          (cd release-assets && sha256sum pkgwall-*.tar.gz pkgwall-*.zip install.sh install.ps1 > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Generate SLSA attestation for checksums
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*
+
+  docker:
+    name: Publish Multi-Arch Container (GHCR)
+    needs: build-binaries
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
+      - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE_NAME }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha
+            type=raw,value=latest
 
-      - name: Build and push multi-arch image
+      - name: Build and push multi-arch distroless image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -88,3 +191,12 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest container image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
