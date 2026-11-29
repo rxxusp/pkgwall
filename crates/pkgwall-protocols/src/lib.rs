@@ -81,10 +81,22 @@ impl ProtocolState {
 /// - `/maven` (Maven 2 repository)
 pub fn build_protocols_router(state: ProtocolState) -> Router {
     Router::new()
+        .route(
+            "/v2/",
+            axum::routing::get(oci::v2_ping).head(oci::v2_ping_head),
+        )
         .nest("/v2", oci::router())
+        .route(
+            "/npm/",
+            axum::routing::get(npm::npm_root).head(npm::npm_root),
+        )
         .nest("/npm", npm::router())
         .nest("/pypi", pypi::router())
         .nest("/cargo", cargo_idx::router())
+        .route(
+            "/maven/",
+            axum::routing::get(maven::root_bad_request).head(maven::root_bad_request),
+        )
         .nest("/maven", maven::router())
         .with_state(state)
 }

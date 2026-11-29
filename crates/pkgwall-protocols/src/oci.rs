@@ -27,7 +27,7 @@ pub fn router() -> Router<ProtocolState> {
         .route("/{*tail}", get(handle_oci_route).head(handle_oci_route))
 }
 
-async fn v2_ping() -> Response {
+pub(crate) async fn v2_ping() -> Response {
     (
         StatusCode::OK,
         [
@@ -40,7 +40,7 @@ async fn v2_ping() -> Response {
         .into_response()
 }
 
-async fn v2_ping_head() -> Response {
+pub(crate) async fn v2_ping_head() -> Response {
     (
         StatusCode::OK,
         [

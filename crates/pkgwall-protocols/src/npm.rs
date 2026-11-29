@@ -7,6 +7,8 @@ use axum::routing::get;
 use axum::Router;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use pkgwall_core::{
     ByteRange, Ecosystem, FetchRequest, PackageEvaluationInput, PkgwallError, ProvenanceBundle,
@@ -15,9 +17,33 @@ use pkgwall_core::{
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 const MAX_PACKUMENT_BYTES: usize = 64 * 1024 * 1024;
 const NPM_INSTALL_ACCEPT: &str = "application/vnd.npm.install-v1+json";
+const MAX_META_CACHE_ENTRIES: usize = 20_000;
+
+#[derive(Clone, Default)]
+struct NpmVersionMeta {
+    published_at: Option<DateTime<Utc>>,
+    license: Option<String>,
+    provenance_bundle: Option<ProvenanceBundle>,
+}
+
+static NPM_VERSION_META_CACHE: OnceLock<DashMap<(String, String), NpmVersionMeta>> =
+    OnceLock::new();
+
+fn version_meta_cache() -> &'static DashMap<(String, String), NpmVersionMeta> {
+    NPM_VERSION_META_CACHE.get_or_init(DashMap::new)
+}
+
+fn cache_version_meta(package_name: &str, version: &str, meta: NpmVersionMeta) {
+    let cache = version_meta_cache();
+    if cache.len() >= MAX_META_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert((package_name.to_string(), version.to_string()), meta);
+}
 
 pub fn router() -> Router<ProtocolState> {
     Router::new()
@@ -25,7 +51,7 @@ pub fn router() -> Router<ProtocolState> {
         .route("/{*path}", get(handle_npm_route).head(handle_npm_route))
 }
 
-async fn npm_root() -> Response {
+pub(crate) async fn npm_root() -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -436,6 +462,16 @@ async fn handle_packument(
             eval_input.license = extract_license(ver_obj);
             eval_input.provenance_bundle = extract_provenance(ver_obj);
 
+            cache_version_meta(
+                package_name,
+                &ver,
+                NpmVersionMeta {
+                    published_at: eval_input.published_at,
+                    license: eval_input.license.clone(),
+                    provenance_bundle: eval_input.provenance_bundle.clone(),
+                },
+            );
+
             let decision = match state.firewall.evaluate(&eval_input).await {
                 Ok(d) => d,
                 Err(e) => return error_response(e),
@@ -519,6 +555,110 @@ async fn handle_packument(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+async fn lookup_npm_version_meta(
+    state: &ProtocolState,
+    package_name: &str,
+    version: &str,
+    client_headers: &HeaderMap,
+) -> NpmVersionMeta {
+    if let Some(entry) = version_meta_cache().get(&(package_name.to_string(), version.to_string()))
+    {
+        return entry.value().clone();
+    }
+
+    // Fallback 1: check cached packument in CAS.
+    for cache_path in [
+        format!("npm/{package_name}/packument.json"),
+        format!("npm/{package_name}/packument.install-v1.json"),
+    ] {
+        if let Ok(Some(artifact)) = state
+            .metadata
+            .get_artifact(Ecosystem::Npm, &cache_path)
+            .await
+        {
+            if let Ok((_, mut stream)) = state.storage.get_stream(&artifact.digest, None).await {
+                let mut buf = Vec::with_capacity(artifact.size.min(1024 * 1024) as usize);
+                let mut ok = true;
+                while let Some(chunk_res) = stream.next().await {
+                    match chunk_res {
+                        Ok(chunk) if buf.len() + chunk.len() <= MAX_PACKUMENT_BYTES => {
+                            buf.extend_from_slice(&chunk);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some(meta) =
+                        extract_version_meta_from_packument(&buf, package_name, version)
+                    {
+                        return meta;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback 2: if quarantine is enabled and we're online, best-effort fetch full packument.
+    if state.firewall.policy().quarantine.enabled && !state.proxy.is_airgapped() {
+        let upstream_base = state.config.upstreams.npm.url.trim_end_matches('/');
+        let upstream_url = format!("{upstream_base}/{package_name}");
+        let mut req = FetchRequest::new(
+            Ecosystem::Npm,
+            format!("npm/{package_name}/packument.json"),
+            upstream_url,
+            package_name,
+        );
+        req.metadata_ttl_secs = Some(state.config.upstreams.npm.metadata_ttl_secs);
+        req.stale_while_revalidate_secs = state.config.upstreams.npm.stale_while_revalidate_secs;
+        req.is_immutable_blob = false;
+        req.default_content_type = "application/json".to_string();
+        req.headers
+            .insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        apply_npm_upstream_auth(&mut req.headers, client_headers, state);
+        if let Ok((_, body_bytes)) = state.proxy.fetch_bytes(req, MAX_PACKUMENT_BYTES).await {
+            if let Some(meta) =
+                extract_version_meta_from_packument(&body_bytes, package_name, version)
+            {
+                return meta;
+            }
+        }
+    }
+
+    NpmVersionMeta::default()
+}
+
+fn extract_version_meta_from_packument(
+    bytes: &[u8],
+    package_name: &str,
+    target_version: &str,
+) -> Option<NpmVersionMeta> {
+    let doc: Value = serde_json::from_slice(bytes).ok()?;
+    let published_at = doc
+        .get("time")
+        .and_then(|t| t.get(target_version))
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
+    let ver_obj = doc
+        .get("versions")
+        .and_then(|v| v.get(target_version))
+        .and_then(|v| v.as_object());
+    let license = ver_obj.and_then(extract_license);
+    let provenance_bundle = ver_obj.and_then(extract_provenance);
+
+    let meta = NpmVersionMeta {
+        published_at,
+        license,
+        provenance_bundle,
+    };
+    cache_version_meta(package_name, target_version, meta.clone());
+    Some(meta)
+}
+
 async fn handle_tarball(
     state: &ProtocolState,
     method: Method,
@@ -527,7 +667,11 @@ async fn handle_tarball(
     version: &str,
     headers: &HeaderMap,
 ) -> Response {
-    let eval_input = PackageEvaluationInput::new(Ecosystem::Npm, package_name, version);
+    let ver_meta = lookup_npm_version_meta(state, package_name, version, headers).await;
+    let mut eval_input = PackageEvaluationInput::new(Ecosystem::Npm, package_name, version);
+    eval_input.published_at = ver_meta.published_at;
+    eval_input.license = ver_meta.license;
+    eval_input.provenance_bundle = ver_meta.provenance_bundle;
     let decision = match state.firewall.evaluate(&eval_input).await {
         Ok(d) => d,
         Err(e) => return error_response(e),

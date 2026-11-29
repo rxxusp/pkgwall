@@ -68,7 +68,7 @@ enum MavenPathKind<'a> {
     },
 }
 
-async fn root_bad_request() -> Response {
+pub(crate) async fn root_bad_request() -> Response {
     error_response(PkgwallError::BadRequest(
         "empty maven repository path".to_string(),
     ))
