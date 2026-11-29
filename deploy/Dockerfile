@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM rust:1.85-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
-ARG TARGETARCH
 WORKDIR /build
 
-# Install cross-compilation prerequisites only when targeting a foreign arch
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake \
     pkg-config \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*

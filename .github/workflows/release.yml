@@ -162,7 +162,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
+      - name: Download native musl Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: docker-artifacts
+          pattern: pkgwall-*-unknown-linux-musl
+          merge-multiple: true
+
+      - name: Prepare multi-arch distroless context
+        run: |
+          mkdir -p docker-ctx/linux/amd64 docker-ctx/linux/arm64
+          tar -xzf docker-artifacts/pkgwall-x86_64-unknown-linux-musl.tar.gz -C /tmp
+          cp /tmp/pkgwall-x86_64-unknown-linux-musl/pkgwall docker-ctx/linux/amd64/pkgwall
+          tar -xzf docker-artifacts/pkgwall-aarch64-unknown-linux-musl.tar.gz -C /tmp
+          cp /tmp/pkgwall-aarch64-unknown-linux-musl/pkgwall docker-ctx/linux/arm64/pkgwall
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM gcr.io/distroless/static-debian12:nonroot
+          ARG TARGETOS
+          ARG TARGETARCH
+          LABEL org.opencontainers.image.title="pkgwall" \
+                org.opencontainers.image.description="Unified enterprise package proxy, cache, and supply-chain firewall for OCI, npm, PyPI, Cargo, and Maven" \
+                org.opencontainers.image.source="https://github.com/rxxusp/pkgwall" \
+                org.opencontainers.image.licenses="Apache-2.0"
+          COPY ${TARGETOS}/${TARGETARCH}/pkgwall /usr/local/bin/pkgwall
+          USER nonroot:nonroot
+          WORKDIR /var/lib/pkgwall
+          VOLUME ["/var/lib/pkgwall"]
+          EXPOSE 8080
+          ENTRYPOINT ["/usr/local/bin/pkgwall"]
+          CMD ["serve", "--bind", "0.0.0.0:8080"]
+          EOF
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -185,14 +215,12 @@ jobs:
         id: build
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: deploy/Dockerfile
+          context: docker-ctx
+          file: docker-ctx/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Attest container image provenance
         uses: actions/attest-build-provenance@v2
