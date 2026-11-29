@@ -88,3 +88,10 @@
 
 - **Decision**: `current_rss_bytes()` reads `/proc/self/statm` on Linux and falls back to `ps -o rss= -p <pid>` on macOS without unsafe FFI (`libc::getrusage` / Mach `task_info`).
 - **Trade-Off**: Spawning `ps` on macOS scrapes `/metrics` slightly slower than an in-process FFI call, while Linux production deployments (distroless containers) incur only a fast `/proc/self/statm` file read and the entire server remains 100% safe Rust.
+
+---
+
+## Commercial-Friendly Licensing & FIPS-Ready Crypto Boundary
+
+- **Strict Apache-2.0 + `NOTICE`:** All workspace crates are licensed exclusively under Apache-2.0 (`Copyright 2026 Graham Richards`), enforced continuously in CI via `deny.toml` (`cargo-deny check advisories licenses bans sources`). There are no dual-licensing schemes, AGPL/BSL clauses, or feature-flagged enterprise paywalls.
+- **Pluggable FIPS 140-3 TLS Path:** All inbound TLS/mTLS (`pkgwall-server/src/tls.rs`) and outbound HTTPS (`reqwest` + `rustls`) transport runs on `rustls 0.23` with explicit `CryptoProvider` initialization, keeping the codebase clean for future FIPS-validated `aws-lc-rs` (`fips` feature) builds without refactoring protocol, proxy, or storage logic.

@@ -6,8 +6,38 @@
 [![Security](https://github.com/rxxusp/pkgwall/actions/workflows/security.yml/badge.svg)](https://github.com/rxxusp/pkgwall/actions/workflows/security.yml)
 [![Release](https://github.com/rxxusp/pkgwall/actions/workflows/release.yml/badge.svg)](https://github.com/rxxusp/pkgwall/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/release-v1.0.1-brightgreen.svg)](CHANGELOG.md)
 
-`pkgwall` proxies and caches **OCI / Docker Registry v2, npm, PyPI, Cargo sparse index, and Maven 2** behind one streaming Rust binary (`~12 MiB` idle RSS) with a built-in Policy-as-Code supply-chain firewall, tamper-evident hash-chained auditing, SARIF 2.1.0 reporting, live `ratatui` TUI, and true zero-outbound air-gapped mirror mode.
+`pkgwall` drops in front of public registries—or your existing Artifactory/Nexus instance—in 15 minutes with **zero migration required on Day 1**. It proxies and caches **OCI / Docker Registry v2, npm, PyPI, Cargo sparse index, and Maven 2** at `~12 MiB` idle RSS with a built-in Policy-as-Code supply-chain firewall (72h release cooldown + OSV/OpenSSF malware blocking + Sigstore provenance + SPDX licenses), tamper-evident hash-chained auditing, SARIF/CSV/NDJSON exports, live `ratatui` TUI, and true zero-outbound air-gapped mirror mode.
+
+---
+
+## 15-Minute Drop-In Wedge (Zero Migration on Day 1)
+
+Run `pkgwall` as a stateless pull-through cache and AI-agent supply-chain shield on developer laptops, CI runners, or in front of an existing Artifactory/Nexus cluster:
+
+```bash
+# 1. Install (macOS & Linux — SHA-256 verified)
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/rxxusp/pkgwall/releases/latest/download/install.sh | sh
+
+# 2. Initialize the 72h release cooldown + OSV malware shield preset
+pkgwall init --preset supply-chain-shield
+
+# 3. Start proxy (zero-config SQLite WAL + local SHA-256 CAS)
+pkgwall serve --config pkgwall.toml
+```
+
+### Copy-Paste 3-Line Client Setup
+
+| Tool / CI | 3-Line Drop-In Config (Full guide: [`docs/quickstart.md`](docs/quickstart.md)) |
+| :--- | :--- |
+| **npm (`.npmrc`)** | `registry=http://127.0.0.1:8080/npm/`<br>`strict-ssl=false` |
+| **pip (`pip.conf`)** | `[global]`<br>`index-url = http://127.0.0.1:8080/pypi/simple/`<br>`trusted-host = 127.0.0.1` |
+| **uv (`uv.toml`)** | `[[index]]`<br>`url = "http://127.0.0.1:8080/pypi/simple/"`<br>`default = true` |
+| **Cargo (`.cargo/config.toml`)** | `[source.crates-io]` `replace-with = "pkgwall"`<br>`[source.pkgwall]` `registry = "sparse+http://127.0.0.1:8080/cargo/index/"` |
+| **Maven (`settings.xml`)** | `<mirrors><mirror><id>pkgwall</id><mirrorOf>*</mirrorOf>`<br>`<url>http://127.0.0.1:8080/maven</url></mirror></mirrors>` |
+| **Docker (`daemon.json`)** | `{"registry-mirrors":["http://127.0.0.1:8080"],`<br>`"insecure-registries":["http://127.0.0.1:8080"]}` |
+| **GitHub Actions / GitLab CI** | Service `ghcr.io/rxxusp/pkgwall:1.0.1` + `NPM_CONFIG_REGISTRY` / `PIP_INDEX_URL` → [`docs/quickstart.md`](docs/quickstart.md) |
 
 ---
 
@@ -16,19 +46,6 @@
 > Rendered with [VHS](https://github.com/charmbracelet/vhs) from [`docs/vhs/firewall-demo.tape`](docs/vhs/firewall-demo.tape) against the real release `pkgwall` binary.
 
 ![pkgwall supply-chain firewall demo](docs/assets/demo.gif)
-
-```text
-pkgwall-demo $ pkgwall policy check --ecosystem npm --package event-stream-evil --version 4.0.1 --sarif report.sarif
-npm:event-stream-evil@4.0.1 -> block (1 violation(s))
-  - [critical / malware / malware.known_malicious] known malicious package event-stream-evil@4.0.1 (MAL-2026-4201): Malicious code in event-stream-evil (npm) - credential exfiltration in postinstall
-
-pkgwall-demo $ pkgwall policy check --ecosystem pypi --package urllib3 --version 2.5.0 --published-at "$RECENT_TS"
-pypi:urllib3@2.5.0 -> quarantine (1 violation(s))
-  - [high / quarantine / quarantine.cooldown] package urllib3@2.5.0 was published 2h ago, inside the 72h release quarantine window
-
-pkgwall-demo $ pkgwall policy check --ecosystem cargo --package serde --version 1.0.219 --published-at 2025-01-15T00:00:00Z --license MIT
-cargo:serde@1.0.219 -> allow (0 violation(s))
-```
 
 ### Live Interactive TUI Dashboard
 
@@ -40,7 +57,7 @@ cargo:serde@1.0.219 -> allow (0 violation(s))
 
 ## Quick Install (macOS, Linux & Windows)
 
-Prebuilt binaries with SHA-256 checksums (`SHA256SUMS.txt`) and SLSA build provenance attestations are published on [GitHub Releases](https://github.com/rxxusp/pkgwall/releases/latest) for **macOS (`arm64`, `x86_64`)**, **Linux (`x86_64`, `aarch64`, GNU & static musl)**, and **Windows (`x86_64`, `arm64`)**:
+Signed prebuilt binaries with **Cosign/Sigstore** bundles (`*.sigstore.json`), **CycloneDX & SPDX SBOMs**, `SHA256SUMS.txt`, and **SLSA Level 3** provenance attestations are published on [GitHub Releases](https://github.com/rxxusp/pkgwall/releases/latest) for **macOS (`arm64`, `x86_64`)**, **Linux (`x86_64`, `aarch64`, GNU & static musl)**, and **Windows (`x86_64`, `arm64`)**:
 
 ```bash
 # macOS & Linux (Shell installer with automatic SHA-256 verification)
@@ -56,95 +73,111 @@ irm https://github.com/rxxusp/pkgwall/releases/latest/download/install.ps1 | iex
 # From source via Cargo (macOS / Linux / Windows, Rust 1.82+)
 cargo install --git https://github.com/rxxusp/pkgwall pkgwall-cli
 
-# Multi-arch distroless container image (linux/amd64 & linux/arm64, nonroot)
-docker pull ghcr.io/rxxusp/pkgwall:latest
+# Multi-arch distroless container image (linux/amd64 & linux/arm64, Cosign-signed)
+docker pull ghcr.io/rxxusp/pkgwall:1.0.1
 ```
 
-Initialize Policy-as-Code and start your universal artifact cache in seconds:
+---
 
-```bash
-pkgwall init                          # generates pkgwall.toml + policy.toml (72h quarantine + OSV feeds)
-pkgwall serve --config pkgwall.toml   # starts proxy on 127.0.0.1:8080 (zero-config SQLite WAL + local CAS)
-pkgwall tui                           # opens live interactive terminal dashboard
-```
+## Resource & Cost Comparison (Renewal Review Ready)
+
+| Dimension | JFrog Artifactory Pro/Enterprise + Xray | Sonatype Nexus Pro + Lifecycle/Firewall | **`pkgwall` (Apache-2.0)** |
+| :--- | :--- | :--- | :--- |
+| **Runtime & Architecture** | JVM + multi-service microservices stack (Postgres, RabbitMQ, Router, Xray) | JVM (Java heap + OrientDB/Postgres + IQ Server) | **Single static Rust binary** (embedded SQLite WAL or Postgres HA) |
+| **Idle RAM Footprint** | `4–16+ GB` RAM baseline | `4–8+ GB` RAM baseline | **`11.97 MiB` RSS** (`< 50 MiB` CI budget) |
+| **Peak RAM (1 GiB+ OCI Layer)** | Multi-GB JVM heap + GC pauses | Multi-GB JVM heap + GC pauses | **`16.28 MiB` RSS** (strict `64 KiB` streaming pipeline) |
+| **Cold Startup Time** | `30–120+ seconds` | `30–90+ seconds` | **`< 100 ms`** |
+| **Supply-Chain Firewall** | Requires paid **Xray / Curation** add-on | Requires paid **Nexus Firewall / IQ** add-on | **Built-in**: 72h cooldown, OSV/OpenSSF malware, Sigstore/PEP 740 provenance, SPDX licenses, SARIF/CSV/NDJSON audit |
+| **Air-Gapped Mirror Mode** | Enterprise tier + manual federation | Enterprise tier | **Built-in** (`server.airgapped = true` + `pkgwall mirror export/import` + offline OSV bundles) |
+| **License & Annual Cost** | Proprietary; ~$15k–$150k+/yr with Xray/Curation | Proprietary; ~$12k–$100k+/yr with Firewall/IQ | **100% Apache-2.0 + NOTICE** (`$0` license, no proprietary gates) |
 
 ---
 
 ## Verified Performance & Memory Budgets
 
-`pkgwall` strictly streams all artifact reads, writes, and upstream cache-fills in bounded `64 KiB` chunks (`mpsc(8)` pipeline — never buffering multi-GB OCI layers or archives in RAM). The reproducible release benchmark harness ([`crates/pkgwall-bench`](crates/pkgwall-bench/src/main.rs)) launches the real `pkgwall` binary, streams a 512 MiB procedural OCI layer cold and warm while continuously sampling OS RSS, verifies exact SHA-256 and `206 Partial Content` byte ranges, and fails CI if any budget regresses:
+`pkgwall` strictly streams all artifact reads, writes, and upstream cache-fills in bounded `64 KiB` chunks (`mpsc(8)` pipeline — never buffering multi-GB OCI layers in RAM). Reproduced with `./target/release/pkgwall-bench --blob-mb 1024 --pkg-requests 200 --markdown`:
 
-| Metric | Measured (`pkgwall-bench --blob-mb 512`) | Budget Gate |
+| Metric | Measured | Budget Gate |
 | :--- | :---: | :---: |
-| **Idle RSS** | **11.75 MiB** | `< 50.00 MiB` |
-| **Cold 512 MiB OCI Layer Peak RSS** | **15.92 MiB** | `< 100.00 MiB` |
-| **Cold Cache-Fill Streaming Throughput** | **302.61 MiB/s** (`1.69s`) | `>= 30.00 MiB/s` |
-| **Warm 512 MiB OCI Layer Peak RSS** | **14.53 MiB** | `< 100.00 MiB` |
-| **Warm Cache-Hit Streaming Throughput** | **96.20 MiB/s** (`5.32s`) | `>= 50.00 MiB/s` |
-| **Upstream Blob Requests (Cold + Warm + Range)** | **1** | `== 1` |
-| **Byte-Range (`bytes=1048576-2097151`)** | **1,048,576 bytes (`206`)** | Exact SHA-256 & byte match |
+| **Idle RSS** | **11.97 MiB** | `< 50.00 MiB` |
+| **Cold 1024 MiB OCI Layer Peak RSS** | **16.28 MiB** | `< 100.00 MiB` |
+| **Cold Cache-Fill Throughput** | **303.57 MiB/s** (`3.37s`) | `>= 30.00 MiB/s` |
+| **Warm 1024 MiB OCI Layer Peak RSS** | **16.31 MiB** | `< 100.00 MiB` |
+| **Warm Cache-Hit Throughput** | **111.62 MiB/s** (`9.17s`) | `>= 50.00 MiB/s` |
+| **Upstream Blob Hits (Cold + Warm + Range)** | **1** | `== 1` |
+| **Byte-Range (`bytes=1048576-2097151`)** | **1048576 bytes (`206`)** | Exact SHA-256 & byte match |
+| **npm + PyPI Burst (200 reqs @ 16x conc.)** | **6516.7 req/s** (`p95 9.2 ms`, peak **16.39 MiB** RSS) | `< 100.00 MiB` RSS |
 
 Reproduce locally:
 
 ```bash
 cargo build --release --bin pkgwall --bin pkgwall-bench
-./target/release/pkgwall-bench --blob-mb 512
+./target/release/pkgwall-bench --blob-mb 1024 --pkg-requests 200 --markdown
 ```
 
 ---
 
-## 5 Universal Package Protocols
-
-All five protocols share one content-addressable SHA-256 blob store (local disk or S3/GCS-compatible object storage), single-flight cache coalescing, stale-while-revalidate offline resilience, and unified firewall enforcement:
-
-| Ecosystem | Mount Path | Key Wire Capabilities | Client Configuration |
-| :--- | :--- | :--- | :--- |
-| **OCI / Docker Registry v2** | `/v2/` | Multi-arch OCI Image Indexes & Docker manifest lists, `Docker-Content-Digest`, streaming/Range blobs, automatic `WWW-Authenticate: Bearer` token exchange | `docker pull localhost:8080/library/alpine:3.21` |
-| **npm** | `/npm/` | Unscoped & scoped (`@scope/pkg`, `@scope%2fpkg`), abbreviated & full packuments, tarball URL rewriting, dist-tag quarantine recalculation, Basic/Bearer auth | `npm config set registry http://127.0.0.1:8080/npm` |
-| **PyPI** | `/pypi/` | PEP 503 HTML & PEP 691 JSON Simple API content negotiation, PEP 503 name normalization, preserved `#sha256=` & `hashes`, wheel/sdist streaming | `pip install --index-url http://127.0.0.1:8080/pypi/simple/ requests` |
-| **Cargo Sparse Index** | `/cargo/` | RFC 2789 `config.json` + prefix paths (`1/`, `2/`, `3/`, `aa/bb/`), `ETag`/`If-None-Match` `304`, NDJSON yanking of blocked versions, `.crate` SHA-256 streaming | `CARGO_REGISTRIES_PKGWALL_INDEX="sparse+http://127.0.0.1:8080/cargo/index/"` |
-| **Maven 2** | `/maven/` | POM/JAR/AAR/WAR/module streaming, `-SNAPSHOT` mutability vs release immutability, `.md5`/`.sha1`/`.sha256`/`.sha512` served from CAS `BlobMeta`, `maven-metadata.xml` filtering | `<url>http://127.0.0.1:8080/maven</url>` |
-
-Full client setup examples for Docker/containerd, npm/pnpm/yarn, pip/uv/Poetry, Cargo, Maven, and Gradle live in [`docs/protocols.md`](docs/protocols.md).
-
----
-
-## Built-In Supply-Chain Firewall (Policy-as-Code TOML)
+## Built-In Supply-Chain Firewall & Auditor-Ready Waiver Trail
 
 Every package pull is evaluated against declarative TOML policies before bytes are delivered:
 
-| Control | Policy Section | What It Enforces |
-| :--- | :--- | :--- |
-| **Release Quarantine / Cooldown** | `[quarantine]` | Holds or blocks releases newer than a configurable window (default `72h`) to defeat zero-day typosquatting & account takeovers, with glob allowlists (`npm:@internal/*`) and audited expiring waivers. |
-| **Malware & Advisory Blocking** | `[malware]` | Background ingestion of **OSV** and **OpenSSF Malicious Packages (`MAL-*`)** feeds (plus offline `.tar.gz`/`.json` bundles for air-gapped networks) with CVSS & critical-severity thresholds. |
-| **Provenance Verification** | `[provenance]` | Cryptographic verification of **Sigstore / Cosign** bundles, **npm** provenance attestations, and **PyPI PEP 740** attestations (ECDSA P-256, Ed25519, X.509 cert extraction, DSSE PAE, subject SHA-256 digest matching) in `warn` or `block` mode. |
-| **SPDX License Enforcement** | `[license]` | Full compound SPDX expression evaluation (`MIT OR Apache-2.0`, `MIT AND AGPL-3.0-only`) via allow/deny lists and `require_known` enforcement. |
-| **Tamper-Evident Audit & SARIF** | `pkgwall audit` | Every allow, warn, quarantine, block, and waiver event is SHA-256 hash-chained (`pkgwall audit --verify`) and exportable to **SARIF 2.1.0** for GitHub Code Scanning / SIEM ingestion. |
+- **72h Release Quarantine / Cooldown** (`[quarantine]`): defeats zero-day typosquatting & hijacked releases, with scoped glob allowlists (`npm:@internal/*`).
+- **Malware & Advisory Blocking** (`[malware]`): background **OSV** & **OpenSSF Malicious Packages (`MAL-*`)** sync plus offline `.tar.gz`/`.json` bundles.
+- **Cryptographic Provenance Verification** (`[provenance]`): verifies **Sigstore / Cosign**, **npm**, and **PyPI PEP 740** attestations (ECDSA P-256, Ed25519, X.509, DSSE PAE, subject SHA-256 matching) in `warn` or `block` modes.
+- **SPDX License Enforcement** (`[license]`): compound SPDX expression evaluation (`MIT OR Apache-2.0`, `MIT AND AGPL-3.0-only`).
+- **Auditor-Ready Waivers & SIEM Exports**: every waiver creation and revocation records *who* approved/revoked, *when*, *expiration*, *rule ID*, and *reason* into the SHA-256 hash-chained audit log:
 
-```toml
-# policy.toml
-mode = "enforce" # enforce | audit | disabled
+```bash
+pkgwall waiver add --ecosystem npm --package axios --version 1.8.2 \
+  --rule quarantine.cooldown --approved-by "secops@acme.com" \
+  --reason "CVE-2026-12345 emergency hotfix" --ttl-hours 72
 
-[quarantine]
-enabled = true
-min_age_hours = 72
-action = "quarantine"
-allowlist = ["npm:@internal/*", "cargo:my-org-*"]
+pkgwall waiver list --json
+pkgwall waiver revoke <WAIVER_ID> --revoked-by "lead@acme.com" --reason "aged past 72h"
 
-[malware]
-enabled = true
-block_malicious = true
-block_critical_advisories = true
-min_cvss_block = 9.0
+# Verify tamper-evident hash chain and export for Splunk, Datadog, auditors, or GitHub Code Scanning
+pkgwall audit --verify --csv --output audit.csv
+pkgwall audit --ndjson --output audit.ndjson
+pkgwall audit --sarif pkgwall.sarif
+```
 
-[provenance]
-enabled = true
-mode = "warn" # warn | block
+---
 
-[license]
-enabled = true
-deny = ["AGPL-3.0-only", "GPL-3.0-only"]
-action = "block"
+## Zero-Downtime Migration from Artifactory or Nexus (`pkgwall migrate`)
+
+Front your legacy registry on Day 1 and stream artifacts into `pkgwall`'s SHA-256 CAS without downtime (see [`docs/migration.md`](docs/migration.md)):
+
+```bash
+# Discover repositories, generate fronting pkgwall.toml, and pre-warm CAS from Artifactory
+pkgwall migrate --from-artifactory https://artifactory.corp.internal/artifactory \
+  --token "$ARTIFACTORY_TOKEN" --output pkgwall.toml --warm
+
+# Or from Sonatype Nexus 3 / Nexus Pro
+pkgwall migrate --from-nexus https://nexus.corp.internal \
+  --username admin --password "$NEXUS_PASSWORD" --output pkgwall.toml --warm
+```
+
+---
+
+## Release Trust & Verification (Cosign + SBOM + SLSA Level 3)
+
+Every release ships Cosign/Sigstore signature bundles (`*.sigstore.json`), **CycloneDX** (`*.cdx.json`) & **SPDX** (`*.spdx.json`) SBOMs, and **SLSA Level 3** GitHub provenance attestations:
+
+```bash
+# Verify release binary archive with Cosign and SLSA Level 3 attestation
+cosign verify-blob \
+  --bundle pkgwall-x86_64-unknown-linux-musl.tar.gz.sigstore.json \
+  --certificate-identity-regexp "^https://github.com/rxxusp/pkgwall/.github/workflows/release.yml@" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  pkgwall-x86_64-unknown-linux-musl.tar.gz
+
+gh attestation verify pkgwall-x86_64-unknown-linux-musl.tar.gz --repo rxxusp/pkgwall
+
+# Verify multi-arch distroless container image
+cosign verify \
+  --certificate-identity-regexp "^https://github.com/rxxusp/pkgwall/.github/workflows/release.yml@" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  ghcr.io/rxxusp/pkgwall:1.0.1
 ```
 
 ---
@@ -153,31 +186,26 @@ action = "block"
 
 | Profile | Storage & Metadata | Auth & Network | Deployment Artifact |
 | :--- | :--- | :--- | :--- |
-| **Developer / Team Box** | Local disk CAS + embedded SQLite (WAL) | Scoped API tokens or local loopback | `pkgwall serve` or [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (includes Prometheus + Grafana dashboard) |
+| **Developer / CI Wedge** | Local disk CAS + embedded SQLite (WAL) | Loopback or scoped API tokens | `pkgwall init --preset supply-chain-shield` or [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (Prometheus + Grafana) |
 | **Enterprise Fleet (HA)** | S3 / GCS-compatible object storage + PostgreSQL | OIDC/JWT (JWKS) + scoped API tokens + optional mTLS (`rustls`) | [`deploy/helm/pkgwall/`](deploy/helm/pkgwall/) |
 | **Air-Gapped / Regulated** | Local CAS or internal S3/MinIO + SQLite/Postgres seeded via `pkgwall mirror import` | Zero outbound calls (`server.airgapped = true`), offline OSV bundles, mTLS | [`deploy/helm/pkgwall/values-airgapped.yaml`](deploy/helm/pkgwall/values-airgapped.yaml) & [`docs/airgapped.md`](docs/airgapped.md) |
-
-Start the full observability stack (`pkgwall` + Prometheus + provisioned Grafana dashboard) in one command:
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d
-```
 
 ---
 
 ## Documentation
 
-- [`docs/architecture.md`](docs/architecture.md) — Workspace crate design, streaming tee pipeline, CAS layout, and engineering trade-offs
+- [`docs/quickstart.md`](docs/quickstart.md) — 15-minute drop-in wedge setup (all 5 ecosystems + GitHub Actions / GitLab CI / AI agents)
+- [`docs/migration.md`](docs/migration.md) — Phased migration from JFrog Artifactory and Sonatype Nexus Pro (`pkgwall migrate`)
+- [`docs/architecture.md`](docs/architecture.md) — Workspace architecture, streaming tee pipeline, CAS layout, and FIPS-ready TLS boundary
 - [`docs/configuration.md`](docs/configuration.md) — Complete `pkgwall.toml` and `policy.toml` reference
-- [`docs/protocols.md`](docs/protocols.md) — Client configuration for OCI/Docker, npm, PyPI, Cargo, and Maven 2
-- [`docs/airgapped.md`](docs/airgapped.md) — Offline mirror export/import and air-gapped advisory feed sync runbook
-- [`SECURITY.md`](SECURITY.md) — Threat model highlights and vulnerability disclosure policy
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Build, test, benchmark, and contribution guidelines
+- [`docs/protocols.md`](docs/protocols.md) — Detailed protocol & client guides (OCI/Docker, npm, PyPI, Cargo, Maven 2)
+- [`docs/airgapped.md`](docs/airgapped.md) — Offline mirror export/import and air-gapped advisory feed runbook
+- [`SECURITY.md`](SECURITY.md) — Cosign/SBOM/SLSA release verification and vulnerability disclosure
 
 ---
 
 ## License
 
-Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+Strictly licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)) — no dual license, no AGPL/BSL, no proprietary gates.
 
 Copyright 2026 Graham Richards.

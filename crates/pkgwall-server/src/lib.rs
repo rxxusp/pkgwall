@@ -15,7 +15,9 @@ use pkgwall_protocols::{build_protocols_router, ProtocolState};
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 
-pub use admin::{AuditChainVerification, ServerStatsResponse};
+pub use admin::{
+    audit_events_to_csv, audit_events_to_ndjson, AuditChainVerification, ServerStatsResponse,
+};
 pub use auth::{hash_token_hex, AuthIdentity, AuthMethod, AuthVerifier};
 pub use metrics::current_rss_bytes;
 pub use tls::{build_tls_server_config, serve, serve_on_listener};

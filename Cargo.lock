@@ -2268,7 +2268,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pkgwall-bench"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-cli"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-core"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-firewall"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-meta"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-protocols"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-proxy"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-server"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-storage"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-tui"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",

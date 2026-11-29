@@ -460,7 +460,7 @@ async fn operational_endpoints_healthz_readyz_and_metrics() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(json["status"], "ok");
-    assert_eq!(json["version"], "0.1.0");
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json["airgapped"], true);
 
     // /readyz -> 200 OK

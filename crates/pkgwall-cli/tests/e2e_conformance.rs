@@ -3,7 +3,7 @@ use axum::extract::{Path as AxumPath, Query as AxumQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use base64::Engine as _;
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -21,6 +21,7 @@ use pkgwall_proxy::StreamingProxy;
 use pkgwall_server::{build_router, hash_token_hex, ServerState};
 use pkgwall_storage::LocalBlobStore;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -1882,4 +1883,418 @@ async fn e2e_resilience_airgap_auth_audit_cli() {
     let cli_sarif: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&cli_sarif_path).unwrap()).unwrap();
     assert_eq!(cli_sarif["version"], "2.1.0");
+}
+
+// ============================================================================
+// 7. Auditor-Ready Waiver Trail, CSV/NDJSON/SARIF Exports & Init Presets
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_waiver_audit_trail_csv_ndjson_and_presets() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `pkgwall init --preset supply-chain-shield`
+    let cfg_path = tmp.path().join("pkgwall.toml");
+    let pol_path = tmp.path().join("policy.toml");
+    let init_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args(["init", "--preset", "supply-chain-shield", "--output"])
+        .arg(&cfg_path)
+        .arg("--policy-output")
+        .arg(&pol_path)
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let loaded = PkgwallConfig::from_file(&cfg_path).unwrap();
+    assert!(loaded.policy.quarantine.enabled);
+    assert_eq!(loaded.policy.quarantine.min_age_hours, 72);
+    assert!(loaded.policy.malware.enabled);
+    assert!(loaded.policy.malware.block_malicious);
+
+    // Also test `--upstream-artifactory` fronting preset
+    let front_cfg = tmp.path().join("front-artifactory.toml");
+    let front_pol = tmp.path().join("front-policy.toml");
+    let front_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "init",
+            "--preset",
+            "ci-cache",
+            "--upstream-artifactory",
+            "https://artifactory.corp.internal/artifactory",
+            "--output",
+        ])
+        .arg(&front_cfg)
+        .arg("--policy-output")
+        .arg(&front_pol)
+        .output()
+        .unwrap();
+    assert!(front_out.status.success());
+    let loaded_front = PkgwallConfig::from_file(&front_cfg).unwrap();
+    assert_eq!(
+        loaded_front.upstreams.npm.url,
+        "https://artifactory.corp.internal/artifactory/api/npm/npm-virtual"
+    );
+    assert_eq!(
+        loaded_front.upstreams.maven.url,
+        "https://artifactory.corp.internal/artifactory/libs-release"
+    );
+
+    // Point storage/metadata of our test config into TempDir
+    let mut work_cfg = loaded;
+    work_cfg.policy_path = None;
+    work_cfg.storage = pkgwall_core::StorageConfig::Local {
+        root: tmp.path().join("blobs"),
+        max_size_bytes: None,
+    };
+    work_cfg.metadata = pkgwall_core::MetadataConfig::Sqlite {
+        path: tmp.path().join("pkgwall.db"),
+    };
+    std::fs::write(&cfg_path, work_cfg.to_toml_string().unwrap()).unwrap();
+
+    // 2. Add audited waiver via CLI
+    let add_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "waiver",
+            "add",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--ecosystem",
+            "npm",
+            "--package",
+            "left-pad",
+            "--version",
+            "1.3.0",
+            "--rule",
+            "quarantine.cooldown",
+            "--approved-by",
+            "secops@acme.com",
+            "--reason",
+            "INC-4210 emergency hotfix, approved in CAB",
+            "--ttl-hours",
+            "48",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "waiver add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    // List waivers as JSON and extract waiver ID
+    let list_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "waiver",
+            "list",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let waivers: Vec<serde_json::Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(waivers.len(), 1);
+    let waiver_id = waivers[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(waivers[0]["approved_by"], "secops@acme.com");
+
+    // 3. Revoke waiver via CLI with actor & reason
+    let revoke_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "waiver",
+            "revoke",
+            &waiver_id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--revoked-by",
+            "lead@acme.com",
+            "--reason",
+            "hotfix aged past 72h",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        revoke_out.status.success(),
+        "waiver revoke failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+
+    // 4. Verify tamper-evident hash chain AND export CSV + NDJSON
+    let csv_path = tmp.path().join("audit.csv");
+    let ndjson_path = tmp.path().join("audit.ndjson");
+    let verify_csv = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "audit",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--verify",
+            "--csv",
+            "--output",
+            csv_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_csv.status.success(),
+        "audit --verify --csv failed: {}",
+        String::from_utf8_lossy(&verify_csv.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_csv.stdout);
+    assert!(verify_stdout.contains("Audit chain valid: true (2 events)"));
+
+    let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_text.starts_with("seq,id,timestamp,ecosystem,package,version,action,outcome,rule_ids,actor,waiver_id,digest,reason,prev_hash,event_hash\n"));
+    assert!(csv_text.contains("waiver_create"));
+    assert!(csv_text.contains("secops@acme.com"));
+    assert!(csv_text.contains("waiver_revoke"));
+    assert!(csv_text.contains("lead@acme.com"));
+    assert!(csv_text.contains(&waiver_id));
+
+    let ndjson_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "audit",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--ndjson",
+            "--output",
+            ndjson_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ndjson_out.status.success());
+    let ndjson_text = std::fs::read_to_string(&ndjson_path).unwrap();
+    let ndjson_lines: Vec<&str> = ndjson_text.lines().collect();
+    assert_eq!(ndjson_lines.len(), 2);
+    for line in ndjson_lines {
+        let obj: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(obj["event_hash"].as_str().unwrap().len() == 64);
+    }
+}
+
+// ============================================================================
+// 8. Migration On-Ramp: `pkgwall migrate --from-artifactory` & `--from-nexus`
+// ============================================================================
+
+async fn spawn_mock_upstream(router: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_migrate_from_artifactory_and_nexus_with_warm() {
+    let art_jar = b"PK\x03\x04artifactory-sample-jar-content".to_vec();
+    let art_jar_clone = art_jar.clone();
+    let art_router = Router::new()
+        .route(
+            "/artifactory/api/repositories",
+            get(|| async {
+                Json(json!([
+                    { "key": "libs-release", "type": "VIRTUAL", "packageType": "Maven", "url": "" },
+                    { "key": "npm-virtual", "type": "VIRTUAL", "packageType": "npm", "url": "" },
+                    { "key": "docker-virtual", "type": "VIRTUAL", "packageType": "Docker", "url": "" },
+                    { "key": "generic-ignored", "type": "LOCAL", "packageType": "Generic", "url": "" }
+                ]))
+            }),
+        )
+        .route(
+            "/artifactory/api/storage/libs-release",
+            get(|| async {
+                Json(json!({
+                    "files": [
+                        { "uri": "/com/acme/app/1.0.0/app-1.0.0.jar", "folder": false }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/artifactory/libs-release/com/acme/app/1.0.0/app-1.0.0.jar",
+            get(move || {
+                let bytes = art_jar_clone.clone();
+                async move { (StatusCode::OK, bytes) }
+            }),
+        );
+    let art_base = spawn_mock_upstream(art_router).await;
+
+    let tmp_art = TempDir::new().unwrap();
+    let art_cfg_out = tmp_art.path().join("migrated-artifactory.toml");
+    let art_base_cfg = PkgwallConfig {
+        storage: pkgwall_core::StorageConfig::Local {
+            root: tmp_art.path().join("blobs"),
+            max_size_bytes: None,
+        },
+        metadata: pkgwall_core::MetadataConfig::Sqlite {
+            path: tmp_art.path().join("pkgwall.db"),
+        },
+        ..Default::default()
+    };
+    let seed_art_cfg = tmp_art.path().join("seed.toml");
+    std::fs::write(&seed_art_cfg, art_base_cfg.to_toml_string().unwrap()).unwrap();
+
+    let art_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "migrate",
+            "--from-artifactory",
+            &format!("{art_base}/artifactory"),
+            "--token",
+            "art-token-123",
+            "--repos",
+            "libs-release,npm-virtual,docker-virtual",
+            "--config",
+            seed_art_cfg.to_str().unwrap(),
+            "--output",
+            art_cfg_out.to_str().unwrap(),
+            "--warm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        art_out.status.success(),
+        "artifactory migrate failed: {}",
+        String::from_utf8_lossy(&art_out.stderr)
+    );
+    let art_summary: serde_json::Value = serde_json::from_slice(&art_out.stdout).unwrap();
+    assert_eq!(art_summary["source_kind"], "artifactory");
+    assert_eq!(art_summary["discovered_repos"].as_array().unwrap().len(), 3);
+    assert_eq!(art_summary["artifacts_warmed"], 1);
+    assert_eq!(art_summary["bytes_warmed"], art_jar.len() as u64);
+
+    let migrated_art_cfg = PkgwallConfig::from_file(&art_cfg_out).unwrap();
+    assert_eq!(
+        migrated_art_cfg.upstreams.maven.url,
+        format!("{art_base}/artifactory/libs-release")
+    );
+    assert_eq!(
+        migrated_art_cfg.upstreams.npm.url,
+        format!("{art_base}/artifactory/api/npm/npm-virtual")
+    );
+
+    // Nexus 3 mock server with 2-page continuationToken pagination
+    let nex_base_cell = Arc::new(std::sync::OnceLock::<String>::new());
+    let nex_base_for_page = nex_base_cell.clone();
+    let nex_tgz_1 = b"nexus-npm-tarball-page1".to_vec();
+    let nex_tgz_2 = b"nexus-npm-tarball-page2".to_vec();
+    let nex_1 = nex_tgz_1.clone();
+    let nex_2 = nex_tgz_2.clone();
+    let nex_router = Router::new()
+        .route(
+            "/service/rest/v1/repositories",
+            get(|| async {
+                Json(json!([
+                    { "name": "npm-group", "format": "npm", "type": "group", "url": "" },
+                    { "name": "maven-public", "format": "maven2", "type": "group", "url": "" }
+                ]))
+            }),
+        )
+        .route(
+            "/service/rest/v1/assets",
+            get(move |AxumQuery(q): AxumQuery<HashMap<String, String>>| {
+                let base_cell = nex_base_for_page.clone();
+                async move {
+                    let base = base_cell.get().cloned().unwrap_or_default();
+                    let repo = q.get("repository").map(String::as_str).unwrap_or("");
+                    if repo != "npm-group" {
+                        return Json(json!({ "items": [], "continuationToken": null }));
+                    }
+                    if q.get("continuationToken").map(String::as_str) == Some("page-2") {
+                        Json(json!({
+                            "items": [{
+                                "path": "pkg-b/-/pkg-b-2.0.0.tgz",
+                                "downloadUrl": format!("{base}/repository/npm-group/pkg-b/-/pkg-b-2.0.0.tgz"),
+                                "contentType": "application/gzip"
+                            }],
+                            "continuationToken": null
+                        }))
+                    } else {
+                        Json(json!({
+                            "items": [{
+                                "path": "pkg-a/-/pkg-a-1.0.0.tgz",
+                                "downloadUrl": format!("{base}/repository/npm-group/pkg-a/-/pkg-a-1.0.0.tgz"),
+                                "contentType": "application/gzip"
+                            }],
+                            "continuationToken": "page-2"
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repository/npm-group/pkg-a/-/pkg-a-1.0.0.tgz",
+            get(move || {
+                let b = nex_1.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        )
+        .route(
+            "/repository/npm-group/pkg-b/-/pkg-b-2.0.0.tgz",
+            get(move || {
+                let b = nex_2.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        );
+    let nex_base = spawn_mock_upstream(nex_router).await;
+    let _ = nex_base_cell.set(nex_base.clone());
+
+    let tmp_nex = TempDir::new().unwrap();
+    let nex_cfg_out = tmp_nex.path().join("migrated-nexus.toml");
+    let nex_seed = tmp_nex.path().join("seed.toml");
+    let nex_base_cfg = PkgwallConfig {
+        storage: pkgwall_core::StorageConfig::Local {
+            root: tmp_nex.path().join("blobs"),
+            max_size_bytes: None,
+        },
+        metadata: pkgwall_core::MetadataConfig::Sqlite {
+            path: tmp_nex.path().join("pkgwall.db"),
+        },
+        ..Default::default()
+    };
+    std::fs::write(&nex_seed, nex_base_cfg.to_toml_string().unwrap()).unwrap();
+
+    let nex_out = Command::new(env!("CARGO_BIN_EXE_pkgwall"))
+        .args([
+            "migrate",
+            "--from-nexus",
+            &nex_base,
+            "--username",
+            "admin",
+            "--password",
+            "secret",
+            "--config",
+            nex_seed.to_str().unwrap(),
+            "--output",
+            nex_cfg_out.to_str().unwrap(),
+            "--warm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nex_out.status.success(),
+        "nexus migrate failed: {}",
+        String::from_utf8_lossy(&nex_out.stderr)
+    );
+    let nex_summary: serde_json::Value = serde_json::from_slice(&nex_out.stdout).unwrap();
+    assert_eq!(nex_summary["source_kind"], "nexus");
+    assert_eq!(nex_summary["artifacts_warmed"], 2);
+    assert_eq!(
+        nex_summary["bytes_warmed"],
+        (nex_tgz_1.len() + nex_tgz_2.len()) as u64
+    );
+
+    let migrated_nex_cfg = PkgwallConfig::from_file(&nex_cfg_out).unwrap();
+    assert_eq!(
+        migrated_nex_cfg.upstreams.npm.url,
+        format!("{nex_base}/repository/npm-group")
+    );
+    assert_eq!(
+        migrated_nex_cfg.upstreams.maven.url,
+        format!("{nex_base}/repository/maven-public")
+    );
 }

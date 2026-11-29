@@ -1,9 +1,11 @@
+mod migrate;
+
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use pkgwall_core::{
-    AdvisoryRecord, AuditQuery, DecisionOutcome, Ecosystem, FirewallEvaluator,
-    PackageEvaluationInput, PkgwallConfig, PolicyConfig, Telemetry, WaiverRecord,
+    AdvisoryRecord, AuditEvent, AuditQuery, DecisionOutcome, Ecosystem, FirewallEvaluator,
+    MetadataStore, PackageEvaluationInput, PkgwallConfig, PolicyConfig, Telemetry, WaiverRecord,
 };
 use pkgwall_firewall::{
     export_offline_feed_bundle, export_sarif, export_sarif_from_audit, import_offline_feed_bundle,
@@ -11,7 +13,9 @@ use pkgwall_firewall::{
 };
 use pkgwall_meta::build_metadata_store;
 use pkgwall_proxy::StreamingProxy;
-use pkgwall_server::{hash_token_hex, serve, ServerState};
+use pkgwall_server::{
+    audit_events_to_csv, audit_events_to_ndjson, hash_token_hex, serve, ServerState,
+};
 use pkgwall_storage::{build_blob_store, export_mirror_bundle, import_mirror_bundle};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -66,6 +70,21 @@ enum Commands {
     },
     /// Launch the live interactive terminal dashboard
     Tui(TuiArgs),
+    /// Migrate repository configs and warm artifacts from Artifactory or Nexus 3
+    Migrate(migrate::MigrateArgs),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum InitPreset {
+    /// 72h release cooldown + OSV/OpenSSF malware blocking (ideal for laptops, CI, and AI agents)
+    #[value(name = "supply-chain-shield")]
+    SupplyChainShield,
+    /// Fast pull-through CI cache with malware blocking and audit-only quarantine
+    #[value(name = "ci-cache")]
+    CiCache,
+    /// Zero-outbound air-gapped mirror mode with offline advisory bundle support
+    #[value(name = "airgapped")]
+    Airgapped,
 }
 
 #[derive(Args)]
@@ -92,7 +111,16 @@ struct InitArgs {
     /// Output path for policy-as-code TOML
     #[arg(long, default_value = "policy.toml")]
     policy_output: PathBuf,
-    /// Generate configuration for air-gapped mirror mode
+    /// Policy & caching preset (`supply-chain-shield`, `ci-cache`, or `airgapped`)
+    #[arg(long, value_enum, default_value_t = InitPreset::SupplyChainShield)]
+    preset: InitPreset,
+    /// Front an existing JFrog Artifactory base URL on Day 1 (e.g., https://artifactory.corp/artifactory)
+    #[arg(long, conflicts_with = "upstream_nexus")]
+    upstream_artifactory: Option<String>,
+    /// Front an existing Sonatype Nexus 3 base URL on Day 1 (e.g., https://nexus.corp)
+    #[arg(long, conflicts_with = "upstream_artifactory")]
+    upstream_nexus: Option<String>,
+    /// Generate configuration for air-gapped mirror mode (shorthand for --preset airgapped)
     #[arg(long)]
     airgapped: bool,
     /// Overwrite existing files
@@ -184,12 +212,21 @@ struct AuditArgs {
     /// Verify the tamper-evident SHA-256 audit hash chain
     #[arg(long)]
     verify: bool,
-    /// Write matching events to a SARIF 2.1.0 report
+    /// Write matching events to a SARIF 2.1.0 report (GitHub Code Scanning)
     #[arg(long)]
     sarif: Option<PathBuf>,
-    /// Output audit events as JSON
-    #[arg(long)]
+    /// Output audit events as structured JSON
+    #[arg(long, conflicts_with_all = ["csv", "ndjson"])]
     json: bool,
+    /// Output audit events as RFC 4180 CSV (compliance / spreadsheet export)
+    #[arg(long, conflicts_with_all = ["json", "ndjson"])]
+    csv: bool,
+    /// Output audit events as NDJSON (Splunk / Datadog SIEM ingestion)
+    #[arg(long, conflicts_with_all = ["json", "csv"])]
+    ndjson: bool,
+    /// Optional file path to write JSON/CSV/NDJSON output instead of stdout
+    #[arg(long)]
+    output: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -235,6 +272,12 @@ struct WaiverListArgs {
 #[derive(Args)]
 struct WaiverRevokeArgs {
     id: String,
+    /// Identity of the person/system revoking this waiver (recorded in tamper-evident audit log)
+    #[arg(long, default_value = "cli-admin")]
+    revoked_by: String,
+    /// Optional audit reason for revocation
+    #[arg(long, default_value = "manual revocation")]
+    reason: String,
     #[arg(long, default_value = "pkgwall.toml")]
     config: PathBuf,
 }
@@ -285,6 +328,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Tui(args) => pkgwall_tui::run_tui(args.url, args.token, args.refresh_ms).await,
+        Commands::Migrate(args) => migrate::run_migrate(args).await,
     }
 }
 
@@ -423,10 +467,60 @@ fn cmd_init(args: InitArgs) -> Result<()> {
         }
     }
 
-    let policy_rel = args.policy_output.display().to_string();
+    let preset = if args.airgapped {
+        InitPreset::Airgapped
+    } else {
+        args.preset
+    };
+    let airgapped = preset == InitPreset::Airgapped;
+
+    let (oci_url, npm_url, pypi_url, cargo_idx, cargo_dl, maven_url) =
+        if let Some(ref base) = args.upstream_artifactory {
+            let b = base.trim_end_matches('/');
+            (
+                format!("{b}/api/docker/docker-virtual"),
+                format!("{b}/api/npm/npm-virtual"),
+                format!("{b}/api/pypi/pypi-virtual"),
+                format!("{b}/api/cargo/cargo-virtual/index"),
+                format!("{b}/api/cargo/cargo-virtual/crates/{{crate}}/{{crate}}-{{version}}.crate"),
+                format!("{b}/libs-release"),
+            )
+        } else if let Some(ref base) = args.upstream_nexus {
+            let b = base.trim_end_matches('/');
+            (
+                format!("{b}/repository/docker-group"),
+                format!("{b}/repository/npm-group"),
+                format!("{b}/repository/pypi-group"),
+                format!("{b}/repository/cargo-group/index"),
+                format!("{b}/repository/cargo-group/crates/{{crate}}/{{crate}}-{{version}}.crate"),
+                format!("{b}/repository/maven-public"),
+            )
+        } else {
+            (
+                "https://registry-1.docker.io".to_string(),
+                "https://registry.npmjs.org".to_string(),
+                "https://pypi.org".to_string(),
+                "https://index.crates.io".to_string(),
+                "https://static.crates.io/crates".to_string(),
+                "https://repo1.maven.org/maven2".to_string(),
+            )
+        };
+
+    // Use forward slashes in TOML path so Windows paths parse cleanly without escape issues.
+    let policy_rel = args.policy_output.to_string_lossy().replace('\\', "/");
+    let metadata_ttl = match preset {
+        InitPreset::CiCache => 600,
+        _ => 300,
+    };
+    let preset_label = match preset {
+        InitPreset::SupplyChainShield => "supply-chain-shield",
+        InitPreset::CiCache => "ci-cache",
+        InitPreset::Airgapped => "airgapped",
+    };
+
     let cfg_content = format!(
-        r#"# pkgwall configuration
-# See docs/configuration.md for all options.
+        r#"# pkgwall configuration (preset: {preset_label})
+# See docs/quickstart.md and docs/configuration.md for all options.
 
 policy_path = "{policy_rel}"
 
@@ -447,26 +541,26 @@ backend = "sqlite"
 path = "./pkgwall-data/pkgwall.db"
 
 [upstreams.oci]
-default_registry = "https://registry-1.docker.io"
-manifest_ttl_secs = 300
+default_registry = "{oci_url}"
+manifest_ttl_secs = {metadata_ttl}
 stale_while_revalidate_secs = 86400
 
 [upstreams.npm]
-url = "https://registry.npmjs.org"
-metadata_ttl_secs = 300
+url = "{npm_url}"
+metadata_ttl_secs = {metadata_ttl}
 
 [upstreams.pypi]
-url = "https://pypi.org"
-metadata_ttl_secs = 300
+url = "{pypi_url}"
+metadata_ttl_secs = {metadata_ttl}
 
 [upstreams.cargo]
-index_url = "https://index.crates.io"
-dl_url = "https://static.crates.io/crates"
-metadata_ttl_secs = 300
+index_url = "{cargo_idx}"
+dl_url = "{cargo_dl}"
+metadata_ttl_secs = {metadata_ttl}
 
 [upstreams.maven]
-url = "https://repo1.maven.org/maven2"
-metadata_ttl_secs = 300
+url = "{maven_url}"
+metadata_ttl_secs = {metadata_ttl}
 
 [auth]
 enabled = false
@@ -483,11 +577,13 @@ allow_anonymous_pulls = false
 metrics_enabled = true
 log_level = "info"
 json_logs = false
-"#,
-        airgapped = args.airgapped
+"#
     );
 
-    let policy_content = r#"# pkgwall Policy-as-Code rules
+    let policy_content = match preset {
+        InitPreset::SupplyChainShield => {
+            r#"# pkgwall Policy-as-Code rules (preset: supply-chain-shield)
+# Recommended Day-1 guardrail for developer laptops, CI runners, and AI coding agents.
 mode = "enforce"  # "enforce" | "audit" | "disabled"
 
 [quarantine]
@@ -505,7 +601,52 @@ min_cvss_block = 9.0
 sync_interval_secs = 3600
 
 [[malware.feeds]]
-name = "openssf-malicious-packages"
+name = "openssf-malicious-packages-npm"
+kind = "osv_zip"
+url = "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip"
+enabled = true
+
+[[malware.feeds]]
+name = "openssf-malicious-packages-pypi"
+kind = "osv_zip"
+url = "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip"
+enabled = true
+
+[provenance]
+enabled = true
+mode = "warn"
+trusted_public_keys = []
+require_ecosystems = []
+allow_unsigned = []
+
+[license]
+enabled = false
+allow = []
+deny = ["AGPL-3.0-only", "GPL-3.0-only"]
+require_known = false
+action = "block"
+"#
+        }
+        InitPreset::CiCache => {
+            r#"# pkgwall Policy-as-Code rules (preset: ci-cache)
+# High-throughput CI pull-through cache: blocks known malware while auditing quarantine.
+mode = "enforce"
+
+[quarantine]
+enabled = true
+min_age_hours = 72
+action = "warn"
+allowlist = []
+ecosystems = []
+
+[malware]
+enabled = true
+block_malicious = true
+block_critical_advisories = false
+sync_interval_secs = 3600
+
+[[malware.feeds]]
+name = "openssf-malicious-packages-npm"
 kind = "osv_zip"
 url = "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip"
 enabled = true
@@ -520,10 +661,48 @@ allow_unsigned = []
 [license]
 enabled = false
 allow = []
+deny = []
+require_known = false
+action = "warn"
+"#
+        }
+        InitPreset::Airgapped => {
+            r#"# pkgwall Policy-as-Code rules (preset: airgapped)
+# Zero-outbound mirror mode: import advisories offline with `pkgwall feed sync --offline-bundle`.
+mode = "enforce"
+
+[quarantine]
+enabled = true
+min_age_hours = 72
+action = "quarantine"
+allowlist = []
+ecosystems = []
+
+[malware]
+enabled = true
+block_malicious = true
+block_critical_advisories = true
+min_cvss_block = 9.0
+sync_interval_secs = 3600
+feeds = []
+# offline_bundle_path = "./pkgwall-data/osv-offline.tar.gz"
+
+[provenance]
+enabled = true
+mode = "block"
+trusted_public_keys = []
+require_ecosystems = []
+allow_unsigned = []
+
+[license]
+enabled = true
+allow = []
 deny = ["AGPL-3.0-only", "GPL-3.0-only"]
 require_known = false
 action = "block"
-"#;
+"#
+        }
+    };
 
     if let Some(parent) = args.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -542,10 +721,17 @@ action = "block"
         .with_context(|| format!("failed to write {}", args.policy_output.display()))?;
 
     println!(
-        "Generated {} and {}",
+        "Generated {} and {} (preset: {preset_label})",
         args.output.display(),
         args.policy_output.display()
     );
+    println!("Next steps:");
+    println!(
+        "  1. Start proxy:  pkgwall serve --config {}",
+        args.output.display()
+    );
+    println!("  2. Point clients (npm / pip / cargo / maven / docker) to http://127.0.0.1:8080");
+    println!("  3. Monitor live: pkgwall tui");
     Ok(())
 }
 
@@ -728,7 +914,9 @@ async fn cmd_audit(args: AuditArgs) -> Result<()> {
             .verify_audit_chain()
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if args.json {
+        let also_exporting =
+            args.sarif.is_some() || args.csv || args.ndjson || args.output.is_some();
+        if args.json && !also_exporting {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             println!(
@@ -742,7 +930,9 @@ async fn cmd_audit(args: AuditArgs) -> Result<()> {
         if !report.valid {
             std::process::exit(2);
         }
-        return Ok(());
+        if !also_exporting {
+            return Ok(());
+        }
     }
 
     let ecosystem = match args.ecosystem.as_deref() {
@@ -772,12 +962,30 @@ async fn cmd_audit(args: AuditArgs) -> Result<()> {
             .with_context(|| format!("failed to write SARIF to {}", sarif_path.display()))?;
     }
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&events)?);
+    let rendered = if args.csv {
+        Some(audit_events_to_csv(&events))
+    } else if args.ndjson {
+        Some(audit_events_to_ndjson(&events))
+    } else if args.json {
+        Some(serde_json::to_string_pretty(&events)?)
     } else {
+        None
+    };
+
+    if let Some(text) = rendered {
+        if let Some(ref out_path) = args.output {
+            std::fs::write(out_path, &text)
+                .with_context(|| format!("failed to write audit export {}", out_path.display()))?;
+        } else {
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+        }
+    } else if args.sarif.is_none() || !args.verify {
         for ev in &events {
             println!(
-                "#{} [{}] {} {}:{}@{} -> {} ({})",
+                "#{} [{}] {} {}:{}@{} -> {} [actor={}] ({})",
                 ev.seq,
                 ev.timestamp.to_rfc3339(),
                 ev.action,
@@ -785,11 +993,55 @@ async fn cmd_audit(args: AuditArgs) -> Result<()> {
                 ev.package_name,
                 ev.version.as_deref().unwrap_or("*"),
                 ev.outcome,
+                ev.actor.as_deref().unwrap_or("-"),
                 ev.reason
             );
         }
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_cli_audit_event(
+    metadata: &dyn MetadataStore,
+    ecosystem: Ecosystem,
+    package_name: &str,
+    version: Option<String>,
+    action: &str,
+    outcome: DecisionOutcome,
+    rule_ids: Vec<String>,
+    reason: String,
+    actor: String,
+    waiver_id: Option<String>,
+) -> Result<()> {
+    let prev_hash = metadata
+        .last_audit_hash()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut event = AuditEvent {
+        seq: 0,
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp: Utc::now(),
+        ecosystem,
+        package_name: package_name.to_string(),
+        version,
+        action: action.to_string(),
+        outcome,
+        rule_ids,
+        reason,
+        actor: Some(actor),
+        client_ip: None,
+        waiver_id,
+        digest: None,
+        prev_hash,
+        event_hash: String::new(),
+    };
+    event.event_hash = event.compute_hash();
+    metadata
+        .append_audit_event(&event)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
 
@@ -819,12 +1071,33 @@ async fn cmd_waiver_add(args: WaiverAddArgs) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    append_cli_audit_event(
+        metadata.as_ref(),
+        waiver.ecosystem,
+        &waiver.package_pattern,
+        Some(waiver.version_pattern.clone()),
+        "waiver_create",
+        DecisionOutcome::Waived,
+        waiver.rule_id.iter().cloned().collect(),
+        format!(
+            "Created waiver {} (approved_by={}, expires={}): {}",
+            waiver.id,
+            waiver.approved_by,
+            waiver.expires_at.to_rfc3339(),
+            waiver.reason
+        ),
+        waiver.approved_by.clone(),
+        Some(waiver.id.clone()),
+    )
+    .await?;
+
     println!(
-        "Created waiver {} ({}:{}@{}, expires {})",
+        "Created waiver {} ({}:{}@{}, approved_by={}, expires={})",
         waiver.id,
         waiver.ecosystem,
         waiver.package_pattern,
         waiver.version_pattern,
+        waiver.approved_by,
         waiver.expires_at.to_rfc3339()
     );
     Ok(())
@@ -868,6 +1141,13 @@ async fn cmd_waiver_revoke(args: WaiverRevokeArgs) -> Result<()> {
     let metadata = build_metadata_store(&cfg.metadata)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let existing = metadata
+        .list_waivers(true)
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|w| w.id == args.id));
+
     let revoked = metadata
         .revoke_waiver(&args.id)
         .await
@@ -875,7 +1155,38 @@ async fn cmd_waiver_revoke(args: WaiverRevokeArgs) -> Result<()> {
     if !revoked {
         bail!("waiver '{}' not found", args.id);
     }
-    println!("Revoked waiver {}", args.id);
+
+    let (eco, pkg, ver, rule_ids) = match existing {
+        Some(w) => (
+            w.ecosystem,
+            w.package_pattern,
+            Some(w.version_pattern),
+            w.rule_id.into_iter().collect(),
+        ),
+        None => (Ecosystem::Npm, "*".to_string(), None, Vec::new()),
+    };
+
+    append_cli_audit_event(
+        metadata.as_ref(),
+        eco,
+        &pkg,
+        ver,
+        "waiver_revoke",
+        DecisionOutcome::Allow,
+        rule_ids,
+        format!(
+            "Revoked waiver {} (revoked_by={}): {}",
+            args.id, args.revoked_by, args.reason
+        ),
+        args.revoked_by.clone(),
+        Some(args.id.clone()),
+    )
+    .await?;
+
+    println!(
+        "Revoked waiver {} (revoked_by={})",
+        args.id, args.revoked_by
+    );
     Ok(())
 }
 
@@ -923,5 +1234,32 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Commands::Policy { .. }));
+
+        let cli =
+            Cli::try_parse_from(["pkgwall", "init", "--preset", "supply-chain-shield"]).unwrap();
+        assert!(matches!(cli.command, Commands::Init(_)));
+
+        let cli = Cli::try_parse_from([
+            "pkgwall",
+            "migrate",
+            "--from-artifactory",
+            "https://artifactory.example.com/artifactory",
+            "--warm",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Migrate(_)));
+
+        let cli = Cli::try_parse_from([
+            "pkgwall",
+            "migrate",
+            "--from-nexus",
+            "https://nexus.example.com",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Migrate(_)));
+
+        let cli = Cli::try_parse_from(["pkgwall", "audit", "--csv", "--verify"]).unwrap();
+        assert!(matches!(cli.command, Commands::Audit(_)));
     }
 }

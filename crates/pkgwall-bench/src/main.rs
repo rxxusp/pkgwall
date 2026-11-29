@@ -53,6 +53,18 @@ struct Args {
     #[arg(long, default_value_t = 50.0)]
     min_warm_mbps: f64,
 
+    /// Number of high-volume npm + PyPI requests to run concurrently (0 to skip)
+    #[arg(long, default_value_t = 200)]
+    pkg_requests: usize,
+
+    /// Concurrency level for high-volume npm + PyPI workload
+    #[arg(long, default_value_t = 16)]
+    pkg_concurrency: usize,
+
+    /// Emit results as a clean Markdown table ready for README / renewal reports
+    #[arg(long)]
+    markdown: bool,
+
     /// Optional path to write a JSON benchmark report
     #[arg(long)]
     json: Option<PathBuf>,
@@ -63,6 +75,10 @@ struct MockUpstreamState {
     expected_digest: String,
     total_bytes: usize,
     blob_hits: Arc<AtomicUsize>,
+    upstream_base: Arc<std::sync::OnceLock<String>>,
+    npm_tarball: Bytes,
+    pypi_wheel: Bytes,
+    pypi_wheel_sha256: String,
 }
 
 #[derive(Serialize)]
@@ -79,6 +95,10 @@ struct BenchReport {
     warm_throughput_mbps: f64,
     upstream_blob_hits: usize,
     range_bytes_verified: usize,
+    pkg_requests_completed: usize,
+    pkg_requests_per_sec: f64,
+    pkg_p95_ms: f64,
+    peak_pkg_rss_mb: f64,
     passed: bool,
     failures: Vec<String>,
 }
@@ -401,6 +421,172 @@ async fn stream_and_verify_blob(
     Ok((elapsed, mbps, peak_rss))
 }
 
+async fn mock_npm_packument(
+    State(state): State<MockUpstreamState>,
+    AxumPath(pkg): AxumPath<String>,
+) -> Response {
+    let base = state
+        .upstream_base
+        .get()
+        .map(String::as_str)
+        .unwrap_or("http://127.0.0.1");
+    let body = serde_json::json!({
+        "name": pkg,
+        "dist-tags": { "latest": "1.0.0" },
+        "time": { "1.0.0": "2024-06-01T00:00:00Z" },
+        "versions": {
+            "1.0.0": {
+                "name": pkg,
+                "version": "1.0.0",
+                "license": "MIT",
+                "dist": {
+                    "tarball": format!("{base}/npm/{pkg}/-/{pkg}-1.0.0.tgz")
+                }
+            }
+        }
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+async fn mock_npm_tarball(State(state): State<MockUpstreamState>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_LENGTH, &state.npm_tarball.len().to_string()),
+        ],
+        state.npm_tarball.clone(),
+    )
+        .into_response()
+}
+
+async fn mock_pypi_simple(
+    State(state): State<MockUpstreamState>,
+    AxumPath(pkg): AxumPath<String>,
+) -> Response {
+    let base = state
+        .upstream_base
+        .get()
+        .map(String::as_str)
+        .unwrap_or("http://127.0.0.1");
+    let filename = format!("{pkg}-1.0.0-py3-none-any.whl");
+    let body = serde_json::json!({
+        "meta": { "api-version": "1.1" },
+        "name": pkg,
+        "files": [{
+            "filename": filename,
+            "url": format!("{base}/pypi/files/{filename}"),
+            "hashes": { "sha256": state.pypi_wheel_sha256 },
+            "upload-time": "2024-06-01T00:00:00Z"
+        }]
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/vnd.pypi.simple.v1+json")],
+        body,
+    )
+        .into_response()
+}
+
+async fn mock_pypi_file(State(state): State<MockUpstreamState>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_LENGTH, &state.pypi_wheel.len().to_string()),
+        ],
+        state.pypi_wheel.clone(),
+    )
+        .into_response()
+}
+
+async fn run_pkg_burst(
+    client: &reqwest::Client,
+    pkgwall_base: &str,
+    total_requests: usize,
+    concurrency: usize,
+    pid: u32,
+    baseline_rss: u64,
+) -> Result<(usize, f64, f64, u64)> {
+    if total_requests == 0 {
+        return Ok((0, 0.0, 0.0, baseline_rss));
+    }
+
+    // Warm 10 npm packages and 10 PyPI packages first so the burst exercises realistic mix of
+    // metadata + artifact downloads across concurrent workers.
+    let urls: Vec<(String, Option<&'static str>)> = (0..total_requests)
+        .map(|i| {
+            let slot = i % 10;
+            match i % 4 {
+                0 => (format!("{pkgwall_base}/npm/bench-pkg-{slot}"), None),
+                1 => (
+                    format!("{pkgwall_base}/npm/bench-pkg-{slot}/-/bench-pkg-{slot}-1.0.0.tgz"),
+                    None,
+                ),
+                2 => (
+                    format!("{pkgwall_base}/pypi/simple/bench-py-{slot}/"),
+                    Some("application/vnd.pypi.simple.v1+json"),
+                ),
+                _ => (format!("{pkgwall_base}/npm/bench-pkg-{slot}"), None),
+            }
+        })
+        .collect();
+
+    let (stop_flag, sampler) = spawn_rss_sampler(pid, baseline_rss);
+    let started = Instant::now();
+    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let mut handles = Vec::with_capacity(urls.len());
+
+    for (url, accept) in urls {
+        let permit = sem.clone().acquire_owned().await?;
+        let cli = client.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let t0 = Instant::now();
+            let mut req = cli.get(&url);
+            if let Some(a) = accept {
+                req = req.header(reqwest::header::ACCEPT, a);
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("burst request failed: {url}"))?;
+            let status = resp.status();
+            let _bytes = resp.bytes().await?;
+            if !status.is_success() {
+                bail!("burst request {url} returned HTTP {status}");
+            }
+            Ok::<f64, anyhow::Error>(t0.elapsed().as_secs_f64() * 1000.0)
+        }));
+    }
+
+    let mut latencies_ms = Vec::with_capacity(handles.len());
+    for h in handles {
+        let lat = h.await??;
+        latencies_ms.push(lat);
+    }
+
+    let elapsed = started.elapsed().as_secs_f64().max(1e-6);
+    stop_flag.store(true, Ordering::Relaxed);
+    let peak_rss = sampler.await.unwrap_or(baseline_rss);
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((latencies_ms.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(latencies_ms.len().saturating_sub(1));
+    let p95_ms = latencies_ms.get(p95_idx).copied().unwrap_or(0.0);
+    let rps = total_requests as f64 / elapsed;
+
+    Ok((total_requests, rps, p95_ms, peak_rss))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -426,19 +612,32 @@ async fn main() -> Result<()> {
 
     // 1. Start in-process mock OCI Registry v2 upstream.
     let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_base_cell = Arc::new(std::sync::OnceLock::new());
+    let npm_tarball = deterministic_chunk(0, 16 * 1024);
+    let pypi_wheel = deterministic_chunk(16 * 1024, 16 * 1024);
+    let pypi_wheel_sha256 = hex::encode(Sha256::digest(&pypi_wheel));
     let mock_state = MockUpstreamState {
         expected_digest: expected_digest.clone(),
         total_bytes,
         blob_hits: upstream_hits.clone(),
+        upstream_base: upstream_base_cell.clone(),
+        npm_tarball,
+        pypi_wheel,
+        pypi_wheel_sha256,
     };
     let app = Router::new()
         .route("/v2/", get(mock_v2_ping))
         .route("/v2/bench/layer/blobs/{digest}", get(mock_get_blob))
+        .route("/npm/{pkg}", get(mock_npm_packument))
+        .route("/npm/{pkg}/-/{file}", get(mock_npm_tarball))
+        .route("/pypi/simple/{pkg}/", get(mock_pypi_simple))
+        .route("/pypi/files/{file}", get(mock_pypi_file))
         .with_state(mock_state);
 
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_addr = upstream_listener.local_addr()?;
     let upstream_url = format!("http://{upstream_addr}");
+    let _ = upstream_base_cell.set(upstream_url.clone());
     tokio::spawn(async move {
         let _ = axum::serve(upstream_listener, app).await;
     });
@@ -455,6 +654,7 @@ async fn main() -> Result<()> {
     let toml_body = format!(
         r#"[server]
 bind = "{pkgwall_bind}"
+public_url = "{pkgwall_base}"
 stream_chunk_size = 65536
 max_concurrent_streams = 64
 upstream_timeout_secs = 60
@@ -472,6 +672,14 @@ default_registry = "{upstream_url}"
 manifest_ttl_secs = 300
 stale_while_revalidate_secs = 86400
 
+[upstreams.npm]
+url = "{upstream_url}/npm"
+metadata_ttl_secs = 300
+
+[upstreams.pypi]
+url = "{upstream_url}/pypi"
+metadata_ttl_secs = 300
+
 [policy]
 mode = "enforce"
 
@@ -483,8 +691,8 @@ feeds = []
 metrics_enabled = true
 log_level = "warn"
 "#,
-        blobs_root = blobs_dir.display(),
-        db_path = db_path.display(),
+        blobs_root = blobs_dir.to_string_lossy().replace('\\', "/"),
+        db_path = db_path.to_string_lossy().replace('\\', "/"),
     );
     std::fs::write(&config_path, toml_body)?;
 
@@ -603,6 +811,21 @@ log_level = "warn"
     }
     let hits_after_range = upstream_hits.load(Ordering::SeqCst);
 
+    // 8. High-volume concurrent npm + PyPI request burst while sampling RSS.
+    let pkg_baseline_rss = read_process_rss_bytes(pid).unwrap_or(idle_rss_bytes);
+    let (pkg_requests_completed, pkg_requests_per_sec, pkg_p95_ms, peak_pkg_rss_bytes) =
+        run_pkg_burst(
+            &client,
+            &pkgwall_base,
+            args.pkg_requests,
+            args.pkg_concurrency,
+            pid,
+            pkg_baseline_rss,
+        )
+        .await
+        .context("high-volume npm/PyPI workload failed")?;
+    let peak_pkg_rss_mb = bytes_to_mib(peak_pkg_rss_bytes);
+
     // Cleanly terminate child before reporting.
     guard.terminate();
 
@@ -653,6 +876,12 @@ log_level = "warn"
             args.min_warm_mbps
         ));
     }
+    if pkg_requests_completed > 0 && peak_pkg_rss_mb >= args.max_peak_rss_mb {
+        failures.push(format!(
+            "peak_pkg_rss_mb ({peak_pkg_rss_mb:.2} MiB) >= max_peak_rss_mb ({:.2} MiB)",
+            args.max_peak_rss_mb
+        ));
+    }
 
     let passed = failures.is_empty();
     let report = BenchReport {
@@ -668,43 +897,99 @@ log_level = "warn"
         warm_throughput_mbps,
         upstream_blob_hits: hits_after_range,
         range_bytes_verified: range_bytes.len(),
+        pkg_requests_completed,
+        pkg_requests_per_sec,
+        pkg_p95_ms,
+        peak_pkg_rss_mb,
         passed,
         failures: failures.clone(),
     };
 
     println!();
-    println!("+----------------------------------+-------------------------+-------------------+");
-    println!("| Metric                           | Measured                | Threshold         |");
-    println!("+----------------------------------+-------------------------+-------------------+");
-    println!(
-        "| Idle RSS (pid {pid:<6})            | {:>8.2} MiB            | < {:>6.2} MiB      |",
-        idle_rss_mb, args.max_idle_rss_mb
-    );
-    println!(
-        "| Cold Stream Peak RSS ({:>4} MiB) | {:>8.2} MiB            | < {:>6.2} MiB      |",
-        args.blob_mb, peak_cold_rss_mb, args.max_peak_rss_mb
-    );
-    println!(
-        "| Cold Cache-Fill Throughput       | {:>8.2} MiB/s ({:>5.2}s) | >= {:>5.2} MiB/s    |",
-        cold_throughput_mbps, cold_elapsed_secs, args.min_cold_mbps
-    );
-    println!(
-        "| Warm Stream Peak RSS ({:>4} MiB) | {:>8.2} MiB            | < {:>6.2} MiB      |",
-        args.blob_mb, peak_warm_rss_mb, args.max_peak_rss_mb
-    );
-    println!(
-        "| Warm Cache-Hit Throughput        | {:>8.2} MiB/s ({:>5.2}s) | >= {:>5.2} MiB/s    |",
-        warm_throughput_mbps, warm_elapsed_secs, args.min_warm_mbps
-    );
-    println!(
-        "| Upstream Blob Hits               | {:>8}                | == 1              |",
-        hits_after_range
-    );
-    println!(
-        "| Byte-Range (1 MiB @ 1 MiB)       | {:>8} bytes (206)    | exact SHA/byte ok |",
-        range_bytes.len()
-    );
-    println!("+----------------------------------+-------------------------+-------------------+");
+    if args.markdown {
+        println!("| Metric | Measured | Budget Gate |");
+        println!("| :--- | :---: | :---: |");
+        println!(
+            "| **Idle RSS** | **{idle_rss_mb:.2} MiB** | `< {:.2} MiB` |",
+            args.max_idle_rss_mb
+        );
+        println!(
+            "| **Cold {} MiB OCI Layer Peak RSS** | **{peak_cold_rss_mb:.2} MiB** | `< {:.2} MiB` |",
+            args.blob_mb, args.max_peak_rss_mb
+        );
+        println!(
+            "| **Cold Cache-Fill Throughput** | **{cold_throughput_mbps:.2} MiB/s** (`{cold_elapsed_secs:.2}s`) | `>= {:.2} MiB/s` |",
+            args.min_cold_mbps
+        );
+        println!(
+            "| **Warm {} MiB OCI Layer Peak RSS** | **{peak_warm_rss_mb:.2} MiB** | `< {:.2} MiB` |",
+            args.blob_mb, args.max_peak_rss_mb
+        );
+        println!(
+            "| **Warm Cache-Hit Throughput** | **{warm_throughput_mbps:.2} MiB/s** (`{warm_elapsed_secs:.2}s`) | `>= {:.2} MiB/s` |",
+            args.min_warm_mbps
+        );
+        println!(
+            "| **Upstream Blob Hits (Cold + Warm + Range)** | **{hits_after_range}** | `== 1` |"
+        );
+        println!(
+            "| **Byte-Range (`bytes={RANGE_START}-{RANGE_END}`)** | **{} bytes (`206`)** | Exact SHA-256 & byte match |",
+            range_bytes.len()
+        );
+        if pkg_requests_completed > 0 {
+            println!(
+                "| **npm + PyPI Burst ({pkg_requests_completed} reqs @ {}x conc.)** | **{pkg_requests_per_sec:.1} req/s** (`p95 {pkg_p95_ms:.1} ms`, peak **{peak_pkg_rss_mb:.2} MiB** RSS) | `< {:.2} MiB` RSS |",
+                args.pkg_concurrency, args.max_peak_rss_mb
+            );
+        }
+    } else {
+        println!(
+            "+------------------------------------------+-----------------------------+-------------------+"
+        );
+        println!(
+            "| Metric                                   | Measured                    | Threshold         |"
+        );
+        println!(
+            "+------------------------------------------+-----------------------------+-------------------+"
+        );
+        println!(
+            "| Idle RSS (pid {pid:<6})                    | {:>8.2} MiB                | < {:>6.2} MiB      |",
+            idle_rss_mb, args.max_idle_rss_mb
+        );
+        println!(
+            "| Cold Stream Peak RSS ({:>4} MiB)         | {:>8.2} MiB                | < {:>6.2} MiB      |",
+            args.blob_mb, peak_cold_rss_mb, args.max_peak_rss_mb
+        );
+        println!(
+            "| Cold Cache-Fill Throughput               | {:>8.2} MiB/s ({:>5.2}s)     | >= {:>5.2} MiB/s    |",
+            cold_throughput_mbps, cold_elapsed_secs, args.min_cold_mbps
+        );
+        println!(
+            "| Warm Stream Peak RSS ({:>4} MiB)         | {:>8.2} MiB                | < {:>6.2} MiB      |",
+            args.blob_mb, peak_warm_rss_mb, args.max_peak_rss_mb
+        );
+        println!(
+            "| Warm Cache-Hit Throughput                | {:>8.2} MiB/s ({:>5.2}s)     | >= {:>5.2} MiB/s    |",
+            warm_throughput_mbps, warm_elapsed_secs, args.min_warm_mbps
+        );
+        println!(
+            "| Upstream Blob Hits                       | {:>8}                    | == 1              |",
+            hits_after_range
+        );
+        println!(
+            "| Byte-Range (1 MiB @ 1 MiB)               | {:>8} bytes (206)        | exact SHA/byte ok |",
+            range_bytes.len()
+        );
+        if pkg_requests_completed > 0 {
+            println!(
+                "| npm+PyPI Burst ({:>4} reqs, peak RSS)    | {:>7.1} req/s ({:>5.2} MiB)  | < {:>6.2} MiB      |",
+                pkg_requests_completed, pkg_requests_per_sec, peak_pkg_rss_mb, args.max_peak_rss_mb
+            );
+        }
+        println!(
+            "+------------------------------------------+-----------------------------+-------------------+"
+        );
+    }
 
     if let Some(ref json_path) = args.json {
         if let Some(parent) = json_path.parent() {

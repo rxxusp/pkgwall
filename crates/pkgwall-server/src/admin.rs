@@ -129,18 +129,40 @@ pub async fn audit_list_handler(
 
     let events = state.metadata.query_audit_events(&query).await?;
 
-    if params
+    match params
         .format
         .as_deref()
-        .is_some_and(|f| f.eq_ignore_ascii_case("sarif"))
+        .map(str::to_ascii_lowercase)
+        .as_deref()
     {
-        let sarif = audit_events_to_sarif(&events);
-        return Ok((
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/sarif+json")],
-            sarif.to_string(),
-        )
-            .into_response());
+        Some("sarif") => {
+            let sarif = audit_events_to_sarif(&events);
+            return Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/sarif+json")],
+                sarif.to_string(),
+            )
+                .into_response());
+        }
+        Some("csv") => {
+            let csv = audit_events_to_csv(&events);
+            return Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+                csv,
+            )
+                .into_response());
+        }
+        Some("ndjson") => {
+            let ndjson = audit_events_to_ndjson(&events);
+            return Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+                ndjson,
+            )
+                .into_response());
+        }
+        _ => {}
     }
 
     Ok(Json(events).into_response())
@@ -205,6 +227,7 @@ pub async fn waivers_create_handler(
 
     state.metadata.create_waiver(&waiver).await?;
 
+    let rule_ids = waiver.rule_id.iter().cloned().collect();
     append_admin_audit(
         &state,
         waiver.ecosystem,
@@ -212,7 +235,14 @@ pub async fn waivers_create_handler(
         Some(waiver.version_pattern.clone()),
         "waiver_create",
         DecisionOutcome::Waived,
-        format!("Created waiver {}: {}", waiver.id, waiver.reason),
+        rule_ids,
+        format!(
+            "Created waiver {} (approved_by={}, expires={}): {}",
+            waiver.id,
+            actor,
+            waiver.expires_at.to_rfc3339(),
+            waiver.reason
+        ),
         Some(actor),
         Some(waiver.id.clone()),
     )
@@ -226,6 +256,13 @@ pub async fn waivers_delete_handler(
     identity: Option<Extension<AuthIdentity>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    let existing = state
+        .metadata
+        .list_waivers(true)
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|w| w.id == id));
+
     let revoked = state.metadata.revoke_waiver(&id).await?;
     if !revoked {
         return Err(ApiError(PkgwallError::NotFound(format!(
@@ -233,16 +270,29 @@ pub async fn waivers_delete_handler(
         ))));
     }
 
-    let actor = identity.map(|Extension(i)| i.subject);
+    let actor = identity
+        .map(|Extension(i)| i.subject)
+        .unwrap_or_else(|| "admin".to_string());
+    let (eco, pkg, ver, rule_ids) = match existing {
+        Some(w) => (
+            w.ecosystem,
+            w.package_pattern,
+            Some(w.version_pattern),
+            w.rule_id.into_iter().collect(),
+        ),
+        None => (Ecosystem::Npm, "*".to_string(), None, Vec::new()),
+    };
+
     append_admin_audit(
         &state,
-        Ecosystem::Npm,
-        "*",
-        None,
+        eco,
+        &pkg,
+        ver,
         "waiver_revoke",
         DecisionOutcome::Allow,
-        format!("Revoked waiver {id}"),
-        actor,
+        rule_ids,
+        format!("Revoked waiver {id} (revoked_by={actor})"),
+        Some(actor),
         Some(id.clone()),
     )
     .await;
@@ -270,6 +320,7 @@ async fn append_admin_audit(
     version: Option<String>,
     action: &str,
     outcome: DecisionOutcome,
+    rule_ids: Vec<String>,
     reason: String,
     actor: Option<String>,
     waiver_id: Option<String>,
@@ -288,7 +339,7 @@ async fn append_admin_audit(
         version,
         action: action.to_string(),
         outcome,
-        rule_ids: Vec::new(),
+        rule_ids,
         reason,
         actor,
         client_ip: None,
@@ -392,12 +443,66 @@ pub fn audit_events_to_sarif(events: &[AuditEvent]) -> serde_json::Value {
                 "driver": {
                     "name": "pkgwall",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/pkgwall/pkgwall"
+                    "informationUri": "https://github.com/rxxusp/pkgwall"
                 }
             },
             "results": results
         }]
     })
+}
+
+/// Converts audit events into RFC 4180 CSV for compliance auditors and spreadsheet ingestion.
+pub fn audit_events_to_csv(events: &[AuditEvent]) -> String {
+    let mut out = String::from(
+        "seq,id,timestamp,ecosystem,package,version,action,outcome,rule_ids,actor,waiver_id,digest,reason,prev_hash,event_hash\n",
+    );
+    for e in events {
+        let fields = [
+            e.seq.to_string(),
+            e.id.clone(),
+            e.timestamp.to_rfc3339(),
+            e.ecosystem.to_string(),
+            e.package_name.clone(),
+            e.version.clone().unwrap_or_default(),
+            e.action.clone(),
+            e.outcome.to_string(),
+            e.rule_ids.join(";"),
+            e.actor.clone().unwrap_or_default(),
+            e.waiver_id.clone().unwrap_or_default(),
+            e.digest.clone().unwrap_or_default(),
+            e.reason.clone(),
+            e.prev_hash.clone(),
+            e.event_hash.clone(),
+        ];
+        for (i, field) in fields.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&csv_escape(field));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Converts audit events into NDJSON (one JSON object per line) for Splunk/Datadog ingestion.
+pub fn audit_events_to_ndjson(events: &[AuditEvent]) -> String {
+    let mut out = String::new();
+    for e in events {
+        if let Ok(line) = serde_json::to_string(e) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
 }
 
 fn parse_outcome(s: &str) -> Result<DecisionOutcome, ApiError> {
