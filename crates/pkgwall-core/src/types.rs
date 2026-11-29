@@ -416,7 +416,11 @@ pub struct FirewallDecision {
 }
 
 impl FirewallDecision {
-    pub fn allow(ecosystem: Ecosystem, package_name: impl Into<String>, version: impl Into<String>) -> Self {
+    pub fn allow(
+        ecosystem: Ecosystem,
+        package_name: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Self {
         Self {
             outcome: DecisionOutcome::Allow,
             ecosystem,

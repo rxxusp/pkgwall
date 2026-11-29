@@ -32,7 +32,7 @@ pub enum ProvenanceMode {
 }
 
 /// Top-level Policy-as-Code TOML configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyConfig {
     pub mode: EnforcementMode,
@@ -40,18 +40,6 @@ pub struct PolicyConfig {
     pub malware: MalwarePolicy,
     pub provenance: ProvenancePolicy,
     pub license: LicensePolicy,
-}
-
-impl Default for PolicyConfig {
-    fn default() -> Self {
-        Self {
-            mode: EnforcementMode::Enforce,
-            quarantine: QuarantinePolicy::default(),
-            malware: MalwarePolicy::default(),
-            provenance: ProvenancePolicy::default(),
-            license: LicensePolicy::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

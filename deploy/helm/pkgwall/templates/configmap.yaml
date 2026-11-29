@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pkgwall.fullname" . }}-config
+  labels:
+    {{- include "pkgwall.labels" . | nindent 4 }}
+data:
+  pkgwall.toml: |
+    [server]
+    bind = "0.0.0.0:8080"
+    {{- if .Values.config.publicUrl }}
+    public_url = {{ .Values.config.publicUrl | quote }}
+    {{- end }}
+    airgapped = {{ .Values.config.airgapped }}
+
+    [storage]
+    backend = "local"
+    root = "/var/lib/pkgwall/blobs"
+    max_size_bytes = {{ .Values.config.maxSizeBytes }}
+
+    [metadata]
+    backend = "sqlite"
+    path = "/var/lib/pkgwall/pkgwall.db"
+
+    [auth]
+    enabled = {{ .Values.config.authEnabled }}
+    allow_anonymous_pulls = {{ .Values.config.allowAnonymousPulls }}
+
+    [policy]
+    mode = {{ .Values.config.policyMode | quote }}
+
+    [policy.quarantine]
+    enabled = {{ gt (.Values.config.quarantineHours | int) 0 }}
+    min_age_hours = {{ .Values.config.quarantineHours }}
+    action = "quarantine"
+
+    [observability]
+    metrics_enabled = true
+    log_level = {{ .Values.config.logLevel | quote }}
+    json_logs = {{ .Values.config.jsonLogs }}

@@ -25,11 +25,9 @@ spdx.workspace = true
 tar.workspace = true
 zip.workspace = true
 tokio.workspace = true
-toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
-pkgwall-meta.workspace = true
 tempfile.workspace = true

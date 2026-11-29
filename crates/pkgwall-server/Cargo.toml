@@ -8,15 +8,10 @@ description = "Enterprise HTTP/HTTPS/mTLS server, OIDC/JWT + scoped API token au
 
 [dependencies]
 pkgwall-core.workspace = true
-pkgwall-firewall.workspace = true
-pkgwall-meta.workspace = true
 pkgwall-protocols.workspace = true
-pkgwall-proxy.workspace = true
-pkgwall-storage.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
-dashmap.workspace = true
 hex.workspace = true
 http.workspace = true
 hyper.workspace = true
@@ -36,4 +31,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
 tempfile.workspace = true

@@ -1,0 +1,11 @@
+# Air-gapped deployment overrides: zero outbound network calls.
+config:
+  airgapped: true
+  policyMode: enforce
+  quarantineHours: 0
+  logLevel: info
+  jsonLogs: true
+
+persistence:
+  enabled: true
+  size: 100Gi

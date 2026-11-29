@@ -1,0 +1,18 @@
+apiVersion: v2
+name: pkgwall
+description: Unified enterprise package proxy, cache, and supply-chain firewall (OCI, npm, PyPI, Cargo, Maven)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - pkgwall
+  - supply-chain
+  - registry
+  - proxy
+  - oci
+  - npm
+  - pypi
+  - cargo
+  - maven
+maintainers:
+  - name: Graham Richards

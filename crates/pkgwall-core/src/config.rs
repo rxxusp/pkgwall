@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PkgwallConfig {
     pub server: ServerConfig,
@@ -15,21 +15,6 @@ pub struct PkgwallConfig {
     pub policy: PolicyConfig,
     pub policy_path: Option<PathBuf>,
     pub observability: ObservabilityConfig,
-}
-
-impl Default for PkgwallConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            storage: StorageConfig::default(),
-            metadata: MetadataConfig::default(),
-            upstreams: UpstreamsConfig::default(),
-            auth: AuthConfig::default(),
-            policy: PolicyConfig::default(),
-            policy_path: None,
-            observability: ObservabilityConfig::default(),
-        }
-    }
 }
 
 impl PkgwallConfig {
@@ -54,10 +39,7 @@ impl PkgwallConfig {
                 ))
             })?;
             cfg.policy = toml::from_str(&policy_raw).map_err(|e| {
-                PkgwallError::Config(format!(
-                    "invalid TOML policy {}: {e}",
-                    resolved.display()
-                ))
+                PkgwallError::Config(format!("invalid TOML policy {}: {e}", resolved.display()))
             })?;
         }
         Ok(cfg)

@@ -91,7 +91,8 @@ pub fn build_protocols_router(state: ProtocolState) -> Router {
 
 /// Converts a `PkgwallError` into an HTTP response with structured JSON body.
 pub fn error_response(err: PkgwallError) -> Response {
-    let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = match &err {
         PkgwallError::FirewallBlocked { decision } => serde_json::json!({
             "error": "supply_chain_firewall_blocked",
@@ -130,7 +131,10 @@ pub fn stream_fetch_response(resp: FetchResponse) -> Response {
         builder = builder.header(header::CONTENT_LENGTH, len.to_string());
     }
     if let (Some((start, end)), Some(total)) = (resp.meta.range_resolved, resp.meta.total_size) {
-        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"));
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        );
     }
     if let Some(ref etag) = resp.meta.etag {
         builder = builder.header(header::ETAG, etag);
