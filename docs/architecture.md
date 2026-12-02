@@ -46,10 +46,10 @@
 
 - **`pkgwall-core`**: Domain types (`Ecosystem`, `BlobDigest`, `CachedArtifact`, `AdvisoryRecord`, `WaiverRecord`, `AuditEvent`), core traits (`BlobStore`, `MetadataStore`, `ProxyEngine`, `FirewallEvaluator`), TOML configuration (`PkgwallConfig`, `PolicyConfig`), and atomic lock-free `Telemetry`.
 - **`pkgwall-storage`**: Content-addressable `LocalBlobStore` (two-level `sha256/<aa>/<bb>/<digest>` layout + `.meta.json`) and streaming S3/GCS `ObjectBlobStore`, plus `.tar.gz` air-gapped mirror bundle import/export and LRU eviction.
-- **`pkgwall-meta`**: `SqliteMetadataStore` (embedded SQLite in WAL mode via `spawn_blocking`) and `PostgresMetadataStore` (connection-pooled via `deadpool-postgres`) implementing `MetadataStore`.
-- **`pkgwall-firewall`**: `SupplyChainFirewall` evaluating release quarantine age, OSV/OpenSSF advisories, cryptographic provenance attestations, SPDX licenses, and glob-matched waivers, plus tamper-evident audit recording and SARIF 2.1.0 export.
-- **`pkgwall-proxy`**: Bounded-memory `StreamingProxy` that tees upstream HTTP responses into CAS staging files in 64 KiB chunks, supports stale-while-revalidate and `Range` reads, and enforces `airgapped` mode at the network boundary.
-- **`pkgwall-protocols`**: Axum sub-routers for `/v2` (OCI), `/npm`, `/pypi`, `/cargo`, and `/maven`, rewriting tarball/index URLs to point back through `pkgwall`.
+- **`pkgwall-meta`**: `SqliteMetadataStore` (embedded SQLite in WAL mode with concurrent reader pool + serialized writer via `spawn_blocking`) and `PostgresMetadataStore` (connection-pooled via `deadpool-postgres` with `rustls` TLS) implementing `MetadataStore`.
+- **`pkgwall-firewall`**: `SupplyChainFirewall` evaluating release quarantine age, OSV/OpenSSF advisories, cryptographic provenance attestations (including Keyless Sigstore Fulcio X.509 + OIDC + Rekor), SPDX licenses, and glob-matched waivers with batch evaluation, hot-reload (`SIGHUP` / HTTP), HMAC webhooks, tamper-evident audit recording, and SARIF 2.1.0 export.
+- **`pkgwall-proxy`**: Bounded-memory `StreamingProxy` that tees upstream HTTP responses into CAS staging files in 64 KiB chunks with single-pass 4-hash computation, `If-None-Match` (`304`) revalidation, concurrent-follower SWR coalescing, and `airgapped` enforcement at the network boundary.
+- **`pkgwall-protocols`**: Axum sub-routers for `/v2` (OCI + 1.1 Referrers), `/npm`, `/pypi`, `/cargo`, `/maven`, `/go`, and `/nuget`, including optional Phase-2 hosted private registry push endpoints.
 - **`pkgwall-server`**: Axum HTTP/HTTPS/mTLS server mounting `pkgwall-protocols`, operational endpoints (`/healthz`, `/readyz`, `/metrics`), `/api/v1/...` admin endpoints, and scoped API token + OIDC/JWT auth middleware. Built purely against `pkgwall-core` traits.
 - **`pkgwall-tui`**: Interactive `ratatui` + `crossterm` dashboard polling `/api/v1/stats` and `/api/v1/audit`.
 - **`pkgwall-cli`**: `clap`-based `pkgwall` binary wiring all subsystems together.

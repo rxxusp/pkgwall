@@ -5,14 +5,20 @@ use pkgwall_core::{
     AdvisoryRecord, AuditEvent, AuditQuery, BlobDigest, CacheStats, CachedArtifact,
     DecisionOutcome, Ecosystem, MetadataStore, PkgwallError, Result, Severity, WaiverRecord,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Embedded SQLite metadata store configured in WAL mode with non-blocking `spawn_blocking` execution.
+const SQLITE_READ_POOL_SIZE: usize = 4;
+
+/// Embedded SQLite metadata store configured in WAL mode with concurrent WAL reader pool
+/// and non-blocking `spawn_blocking` execution.
 #[derive(Clone)]
 pub struct SqliteMetadataStore {
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Vec<Arc<Mutex<Connection>>>,
+    next_reader: Arc<AtomicUsize>,
 }
 
 impl SqliteMetadataStore {
@@ -32,7 +38,21 @@ impl SqliteMetadataStore {
         let conn = Connection::open(path).map_err(|e| {
             PkgwallError::Metadata(format!("failed opening sqlite {}: {e}", path.display()))
         })?;
-        Self::init_conn(conn)
+        let mut store = Self::init_conn(conn)?;
+        let mut readers = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
+        for _ in 0..SQLITE_READ_POOL_SIZE {
+            if let Ok(rconn) = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = rconn.execute_batch("PRAGMA busy_timeout=5000;");
+                readers.push(Arc::new(Mutex::new(rconn)));
+            }
+        }
+        if !readers.is_empty() {
+            store.readers = readers;
+        }
+        Ok(store)
     }
 
     /// Opens an isolated in-memory SQLite database (useful for tests).
@@ -129,21 +149,41 @@ impl SqliteMetadataStore {
         )
         .map_err(|e| PkgwallError::Metadata(format!("failed running sqlite migrations: {e}")))?;
 
+        let writer = Arc::new(Mutex::new(conn));
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            readers: vec![Arc::clone(&writer)],
+            writer,
+            next_reader: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    async fn run_blocking<F, T>(&self, f: F) -> Result<T>
+    async fn run_write<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
+        let conn = Arc::clone(&self.writer);
         tokio::task::spawn_blocking(move || {
             let mut guard = conn
                 .lock()
                 .map_err(|_| PkgwallError::Metadata("sqlite mutex poisoned".to_string()))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| PkgwallError::Metadata(format!("sqlite blocking task failed: {e}")))?
+    }
+
+    async fn run_read<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        let conn = Arc::clone(&self.readers[idx]);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| PkgwallError::Metadata("sqlite reader mutex poisoned".to_string()))?;
             f(&mut guard)
         })
         .await
@@ -355,7 +395,7 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> Result<Option<CachedArtifact>> {
         let eco = ecosystem.as_str().to_string();
         let path = path.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             conn.query_row(
                 "SELECT id, ecosystem, package_name, version, path, digest, size, content_type,
                         etag, upstream_url, published_at, license, fetched_at, expires_at,
@@ -372,7 +412,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn upsert_artifact(&self, artifact: &CachedArtifact) -> Result<()> {
         let art = artifact.clone();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             conn.execute(
                 "INSERT INTO artifacts (
                     id, ecosystem, package_name, version, path, digest, size, content_type,
@@ -425,7 +465,7 @@ impl MetadataStore for SqliteMetadataStore {
         let eco = ecosystem.as_str().to_string();
         let path = path.to_string();
         let now = Utc::now().to_rfc3339();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             conn.execute(
                 "UPDATE artifacts
                  SET hit_count = hit_count + 1, last_accessed_at = ?1
@@ -438,10 +478,56 @@ impl MetadataStore for SqliteMetadataStore {
         .await
     }
 
+    async fn record_hits_batch(
+        &self,
+        hits: &[(Ecosystem, String, u64, DateTime<Utc>)],
+    ) -> Result<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let owned: Vec<(String, String, i64, String)> = hits
+            .iter()
+            .map(|(eco, path, count, ts)| {
+                (
+                    eco.as_str().to_string(),
+                    path.clone(),
+                    (*count).min(i64::MAX as u64) as i64,
+                    ts.to_rfc3339(),
+                )
+            })
+            .collect();
+        self.run_write(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| PkgwallError::Metadata(format!("record_hits_batch tx failed: {e}")))?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "UPDATE artifacts
+                         SET hit_count = hit_count + ?1, last_accessed_at = ?2
+                         WHERE ecosystem = ?3 AND path = ?4",
+                    )
+                    .map_err(|e| {
+                        PkgwallError::Metadata(format!("record_hits_batch prepare failed: {e}"))
+                    })?;
+                for (eco, path, count, ts) in &owned {
+                    stmt.execute(params![count, ts, eco, path]).map_err(|e| {
+                        PkgwallError::Metadata(format!("record_hits_batch execute failed: {e}"))
+                    })?;
+                }
+            }
+            tx.commit().map_err(|e| {
+                PkgwallError::Metadata(format!("record_hits_batch commit failed: {e}"))
+            })?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn delete_artifact(&self, ecosystem: Ecosystem, path: &str) -> Result<bool> {
         let eco = ecosystem.as_str().to_string();
         let path = path.to_string();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             let changed = conn
                 .execute(
                     "DELETE FROM artifacts WHERE ecosystem = ?1 AND path = ?2",
@@ -466,7 +552,7 @@ impl MetadataStore for SqliteMetadataStore {
             limit.min(i64::MAX as usize) as i64
         };
         let off = offset.min(i64::MAX as usize) as i64;
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let mut items = Vec::new();
             if let Some(eco_str) = eco {
                 let mut stmt = conn
@@ -510,7 +596,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn list_lru_artifacts(&self, limit: usize) -> Result<Vec<CachedArtifact>> {
         let lim = limit.min(i64::MAX as usize) as i64;
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, ecosystem, package_name, version, path, digest, size, content_type,
@@ -537,7 +623,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn upsert_advisories(&self, advisories: &[AdvisoryRecord]) -> Result<usize> {
         let advs = advisories.to_vec();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             let tx = conn
                 .transaction()
                 .map_err(|e| PkgwallError::Metadata(format!("advisory tx failed: {e}")))?;
@@ -598,7 +684,7 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> Result<Vec<AdvisoryRecord>> {
         let eco = ecosystem.as_str().to_string();
         let pkg = package_name.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, source, ecosystem, package_name, affected_versions, summary,
@@ -620,7 +706,7 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn advisory_count(&self) -> Result<u64> {
-        self.run_blocking(|conn| {
+        self.run_read(|conn| {
             let count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM advisories", [], |row| row.get(0))
                 .map_err(|e| PkgwallError::Metadata(format!("advisory_count failed: {e}")))?;
@@ -631,7 +717,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn create_waiver(&self, waiver: &WaiverRecord) -> Result<()> {
         let w = waiver.clone();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             conn.execute(
                 "INSERT INTO waivers (
                     id, ecosystem, package_pattern, version_pattern, rule_id,
@@ -657,7 +743,7 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn list_waivers(&self, include_revoked: bool) -> Result<Vec<WaiverRecord>> {
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let sql = if include_revoked {
                 "SELECT id, ecosystem, package_pattern, version_pattern, rule_id,
                         reason, approved_by, created_at, expires_at, revoked
@@ -695,7 +781,7 @@ impl MetadataStore for SqliteMetadataStore {
         let rule = rule_id.map(|s| s.to_string());
         let now = Utc::now();
 
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, ecosystem, package_pattern, version_pattern, rule_id,
@@ -734,7 +820,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn revoke_waiver(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             let changed = conn
                 .execute(
                     "UPDATE waivers SET revoked = 1 WHERE id = ?1 AND revoked = 0",
@@ -748,7 +834,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn append_audit_event(&self, event: &AuditEvent) -> Result<i64> {
         let ev = event.clone();
-        self.run_blocking(move |conn| {
+        self.run_write(move |conn| {
             let rule_ids_json = serde_json::to_string(&ev.rule_ids)
                 .map_err(|e| PkgwallError::Metadata(format!("failed serializing rule_ids: {e}")))?;
             conn.execute(
@@ -780,8 +866,62 @@ impl MetadataStore for SqliteMetadataStore {
         .await
     }
 
+    async fn append_chained_audit_event(&self, mut event: AuditEvent) -> Result<AuditEvent> {
+        self.run_write(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| PkgwallError::Metadata(format!("audit chain tx failed: {e}")))?;
+            let prev: Option<String> = tx
+                .query_row(
+                    "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| PkgwallError::Metadata(format!("last_audit_hash failed: {e}")))?;
+            event.prev_hash = prev
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| AuditEvent::GENESIS_HASH.to_string());
+            event.event_hash = event.compute_hash();
+            let rule_ids_json = serde_json::to_string(&event.rule_ids)
+                .map_err(|e| PkgwallError::Metadata(format!("failed serializing rule_ids: {e}")))?;
+            tx.execute(
+                "INSERT INTO audit_events (
+                    id, timestamp, ecosystem, package_name, version, action, outcome,
+                    rule_ids, reason, actor, client_ip, waiver_id, digest, prev_hash, event_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    event.id,
+                    event.timestamp.to_rfc3339(),
+                    event.ecosystem.as_str(),
+                    event.package_name,
+                    event.version,
+                    event.action,
+                    event.outcome.as_str(),
+                    rule_ids_json,
+                    event.reason,
+                    event.actor,
+                    event.client_ip,
+                    event.waiver_id,
+                    event.digest,
+                    event.prev_hash,
+                    event.event_hash,
+                ],
+            )
+            .map_err(|e| {
+                PkgwallError::Metadata(format!("append_chained_audit_event failed: {e}"))
+            })?;
+            event.seq = tx.last_insert_rowid();
+            tx.commit().map_err(|e| {
+                PkgwallError::Metadata(format!("append_chained_audit_event commit failed: {e}"))
+            })?;
+            Ok(event)
+        })
+        .await
+    }
+
     async fn last_audit_hash(&self) -> Result<String> {
-        self.run_blocking(|conn| {
+        self.run_read(|conn| {
             let hash: Option<String> = conn
                 .query_row(
                     "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
@@ -797,7 +937,7 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn query_audit_events(&self, query: &AuditQuery) -> Result<Vec<AuditEvent>> {
         let q = query.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let mut sql = String::from(
                 "SELECT seq, id, timestamp, ecosystem, package_name, version, action, outcome,
                         rule_ids, reason, actor, client_ip, waiver_id, digest, prev_hash, event_hash
@@ -854,7 +994,7 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn all_audit_events_ordered(&self) -> Result<Vec<AuditEvent>> {
-        self.run_blocking(|conn| {
+        self.run_read(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT seq, id, timestamp, ecosystem, package_name, version, action, outcome,
@@ -878,8 +1018,43 @@ impl MetadataStore for SqliteMetadataStore {
         .await
     }
 
+    async fn list_audit_events_after_seq(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let lim = limit.min(i64::MAX as usize) as i64;
+        self.run_read(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, id, timestamp, ecosystem, package_name, version, action, outcome,
+                            rule_ids, reason, actor, client_ip, waiver_id, digest, prev_hash, event_hash
+                     FROM audit_events
+                     WHERE seq > ?1
+                     ORDER BY seq ASC
+                     LIMIT ?2",
+                )
+                .map_err(|e| {
+                    PkgwallError::Metadata(format!(
+                        "list_audit_events_after_seq prepare failed: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map(params![after_seq, lim], row_to_audit)
+                .map_err(|e| {
+                    PkgwallError::Metadata(format!("list_audit_events_after_seq query failed: {e}"))
+                })?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r.map_err(|e| PkgwallError::Metadata(format!("row error: {e}")))?);
+            }
+            Ok(items)
+        })
+        .await
+    }
+
     async fn stats(&self) -> Result<CacheStats> {
-        self.run_blocking(|conn| {
+        self.run_read(|conn| {
             let (total_artifacts, total_bytes, total_blobs): (i64, i64, i64) = conn
                 .query_row(
                     "SELECT COUNT(*), COALESCE(SUM(size), 0), COUNT(DISTINCT digest) FROM artifacts",
@@ -910,7 +1085,7 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn health_check(&self) -> Result<()> {
-        self.run_blocking(|conn| {
+        self.run_read(|conn| {
             conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
                 .map_err(|e| PkgwallError::Metadata(format!("sqlite health check failed: {e}")))?;
             Ok(())

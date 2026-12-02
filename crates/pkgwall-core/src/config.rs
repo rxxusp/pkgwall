@@ -68,6 +68,8 @@ pub struct ServerConfig {
     pub upstream_timeout_secs: u64,
     /// Optional TLS / mTLS configuration.
     pub tls: Option<TlsConfig>,
+    /// Enable Phase-2 hosted private registry push/publish endpoints (`PUT`/`POST`).
+    pub enable_hosted_push: bool,
 }
 
 impl Default for ServerConfig {
@@ -80,6 +82,7 @@ impl Default for ServerConfig {
             max_concurrent_streams: 256,
             upstream_timeout_secs: 30,
             tls: None,
+            enable_hosted_push: true,
         }
     }
 }
@@ -107,6 +110,8 @@ pub enum StorageConfig {
         prefix: Option<String>,
         access_key_id: Option<String>,
         secret_access_key: Option<String>,
+        #[serde(default)]
+        session_token: Option<String>,
         #[serde(default)]
         path_style: bool,
         temp_dir: Option<PathBuf>,
@@ -143,6 +148,10 @@ pub enum MetadataConfig {
         url: String,
         #[serde(default = "default_pg_pool")]
         max_connections: u32,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        ca_cert_path: Option<PathBuf>,
     },
 }
 
@@ -166,6 +175,8 @@ pub struct UpstreamsConfig {
     pub pypi: UpstreamEndpointConfig,
     pub cargo: CargoUpstreamConfig,
     pub maven: UpstreamEndpointConfig,
+    pub go: GoUpstreamConfig,
+    pub nuget: NugetUpstreamConfig,
 }
 
 impl Default for UpstreamsConfig {
@@ -185,6 +196,58 @@ impl Default for UpstreamsConfig {
                 url: "https://repo1.maven.org/maven2".to_string(),
                 ..UpstreamEndpointConfig::default()
             },
+            go: GoUpstreamConfig::default(),
+            nuget: NugetUpstreamConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoUpstreamConfig {
+    pub url: String,
+    pub sumdb_url: String,
+    pub metadata_ttl_secs: u64,
+    pub stale_while_revalidate_secs: u64,
+    pub auth_token: Option<String>,
+}
+
+impl Default for GoUpstreamConfig {
+    fn default() -> Self {
+        Self {
+            url: "https://proxy.golang.org".to_string(),
+            sumdb_url: "https://sum.golang.org".to_string(),
+            metadata_ttl_secs: 300,
+            stale_while_revalidate_secs: 86_400,
+            auth_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NugetUpstreamConfig {
+    pub url: String,
+    pub flatcontainer_url: String,
+    pub registration_url: String,
+    pub metadata_ttl_secs: u64,
+    pub stale_while_revalidate_secs: u64,
+    pub auth_token: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl Default for NugetUpstreamConfig {
+    fn default() -> Self {
+        Self {
+            url: "https://api.nuget.org/v3/index.json".to_string(),
+            flatcontainer_url: "https://api.nuget.org/v3-flatcontainer".to_string(),
+            registration_url: "https://api.nuget.org/v3/registration5-gz-semver2".to_string(),
+            metadata_ttl_secs: 300,
+            stale_while_revalidate_secs: 86_400,
+            auth_token: None,
+            username: None,
+            password: None,
         }
     }
 }

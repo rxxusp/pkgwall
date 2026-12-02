@@ -1,4 +1,4 @@
-use crate::types::Ecosystem;
+use crate::types::{DecisionOutcome, Ecosystem};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -40,6 +40,7 @@ pub struct PolicyConfig {
     pub malware: MalwarePolicy,
     pub provenance: ProvenancePolicy,
     pub license: LicensePolicy,
+    pub webhooks: WebhookConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +132,14 @@ pub struct ProvenancePolicy {
     pub mode: ProvenanceMode,
     /// Trusted public keys (PEM) for Sigstore/Cosign/ECDSA/Ed25519 verification.
     pub trusted_public_keys: Vec<TrustedKeyConfig>,
+    /// Optional Fulcio / Sigstore root CA certificates (PEM) for keyless OIDC verification.
+    pub trusted_root_certs_pem: Vec<String>,
+    /// Allowed OIDC issuers in keyless Fulcio certificates (e.g., `https://token.actions.githubusercontent.com`).
+    pub allowed_oidc_issuers: Vec<String>,
+    /// Allowed OIDC identity SAN globs (e.g., `https://github.com/org/*`).
+    pub allowed_identities: Vec<String>,
+    /// Require a Rekor transparency log entry when using keyless verification.
+    pub require_rekor_entry: bool,
     /// Ecosystems requiring provenance attestations when enabled.
     pub require_ecosystems: Vec<Ecosystem>,
     /// Glob patterns exempted from provenance requirements.
@@ -143,8 +152,36 @@ impl Default for ProvenancePolicy {
             enabled: false,
             mode: ProvenanceMode::Warn,
             trusted_public_keys: Vec::new(),
+            trusted_root_certs_pem: Vec::new(),
+            allowed_oidc_issuers: Vec::new(),
+            allowed_identities: Vec::new(),
+            require_rekor_entry: false,
             require_ecosystems: Vec::new(),
             allow_unsigned: Vec::new(),
+        }
+    }
+}
+
+/// Real-time webhook alerting configuration for firewall decisions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhookConfig {
+    pub enabled: bool,
+    /// Destination HTTP/HTTPS webhook URLs.
+    pub urls: Vec<String>,
+    /// Optional HMAC-SHA256 shared secret for signing `X-Pkgwall-Signature-256`.
+    pub secret: Option<String>,
+    /// Outcomes triggering alerts (empty defaults to `[Block, Quarantine]`).
+    pub outcomes: Vec<DecisionOutcome>,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            urls: Vec::new(),
+            secret: None,
+            outcomes: vec![DecisionOutcome::Block, DecisionOutcome::Quarantine],
         }
     }
 }

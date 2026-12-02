@@ -2268,7 +2268,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pkgwall-bench"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2307,6 +2307,7 @@ dependencies = [
  "pkgwall-server",
  "pkgwall-storage",
  "pkgwall-tui",
+ "quick-xml",
  "reqwest",
  "serde",
  "serde_json",
@@ -2324,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2340,15 +2341,17 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-firewall"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "ed25519-dalek",
  "flate2",
+ "futures-util",
  "glob-match",
  "hex",
+ "hmac 0.12.1",
  "p256",
  "pkgwall-core",
  "reqwest",
@@ -2368,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-meta"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2376,15 +2379,19 @@ dependencies = [
  "glob-match",
  "pkgwall-core",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "pkgwall-protocols"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2412,11 +2419,13 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+ "uuid",
+ "zip",
 ]
 
 [[package]]
 name = "pkgwall-proxy"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2424,11 +2433,14 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures-util",
+ "hex",
  "http",
+ "md-5 0.10.6",
  "pkgwall-core",
  "pkgwall-meta",
  "pkgwall-storage",
  "reqwest",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -2439,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-server"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2470,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "pkgwall-storage"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2492,13 +2504,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
  "url",
  "uuid",
 ]
 
 [[package]]
 name = "pkgwall-tui"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",

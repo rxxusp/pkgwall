@@ -16,8 +16,16 @@ pub async fn build_metadata_store(config: &MetadataConfig) -> Result<Arc<dyn Met
         MetadataConfig::Postgres {
             url,
             max_connections,
+            tls,
+            ca_cert_path,
         } => Ok(Arc::new(
-            PostgresMetadataStore::connect(url, *max_connections).await?,
+            PostgresMetadataStore::connect_with_options(
+                url,
+                *max_connections,
+                *tls,
+                ca_cert_path.as_deref(),
+            )
+            .await?,
         )),
     }
 }

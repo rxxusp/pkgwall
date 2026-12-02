@@ -1,14 +1,15 @@
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use pkgwall_core::{OidcConfig, PkgwallConfig};
+use pkgwall_core::{OidcConfig, PkgwallConfig, RequestContext};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -396,7 +397,7 @@ enum RoutePolicy {
     RequireAny(&'static [&'static str]),
 }
 
-fn classify_route(path: &str) -> RoutePolicy {
+fn classify_route(method: &Method, path: &str) -> RoutePolicy {
     if path == "/healthz" || path == "/readyz" {
         return RoutePolicy::Public;
     }
@@ -418,35 +419,73 @@ fn classify_route(path: &str) -> RoutePolicy {
     if path == "/api/v1/waivers" || path.starts_with("/api/v1/waivers/") {
         return RoutePolicy::RequireAny(&["admin:waiver", "admin:*"]);
     }
-    if path == "/api/v1/policy/check" {
+    if path == "/api/v1/policy/check" || path == "/api/v1/policy/check-batch" {
         return RoutePolicy::RequireAny(&["admin:policy", "admin:audit", "admin:*"]);
     }
-    if path == "/v2" || path.starts_with("/v2/") {
-        return RoutePolicy::AnonymousPullable {
-            required_scope: "pull:oci",
+    if path == "/api/v1/policy/reload" {
+        return RoutePolicy::RequireAny(&["admin:policy", "admin:*"]);
+    }
+
+    let is_write = matches!(
+        *method,
+        Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+    );
+    let protocol_scopes: Option<(&'static str, &'static [&'static str])> =
+        if path == "/v2" || path.starts_with("/v2/") {
+            Some(("pull:oci", &["push:oci", "push:*", "admin:*"]))
+        } else if path == "/npm" || path.starts_with("/npm/") {
+            Some(("pull:npm", &["push:npm", "push:*", "admin:*"]))
+        } else if path == "/pypi" || path.starts_with("/pypi/") {
+            Some(("pull:pypi", &["push:pypi", "push:*", "admin:*"]))
+        } else if path == "/cargo" || path.starts_with("/cargo/") {
+            Some(("pull:cargo", &["push:cargo", "push:*", "admin:*"]))
+        } else if path == "/maven" || path.starts_with("/maven/") {
+            Some(("pull:maven", &["push:maven", "push:*", "admin:*"]))
+        } else if path == "/go" || path.starts_with("/go/") {
+            Some(("pull:go", &["push:go", "push:*", "admin:*"]))
+        } else if path == "/nuget" || path.starts_with("/nuget/") {
+            Some(("pull:nuget", &["push:nuget", "push:*", "admin:*"]))
+        } else {
+            None
+        };
+
+    if let Some((pull_scope, push_scopes)) = protocol_scopes {
+        return if is_write {
+            RoutePolicy::RequireAny(push_scopes)
+        } else {
+            RoutePolicy::AnonymousPullable {
+                required_scope: pull_scope,
+            }
         };
     }
-    if path == "/npm" || path.starts_with("/npm/") {
-        return RoutePolicy::AnonymousPullable {
-            required_scope: "pull:npm",
-        };
-    }
-    if path == "/pypi" || path.starts_with("/pypi/") {
-        return RoutePolicy::AnonymousPullable {
-            required_scope: "pull:pypi",
-        };
-    }
-    if path == "/cargo" || path.starts_with("/cargo/") {
-        return RoutePolicy::AnonymousPullable {
-            required_scope: "pull:cargo",
-        };
-    }
-    if path == "/maven" || path.starts_with("/maven/") {
-        return RoutePolicy::AnonymousPullable {
-            required_scope: "pull:maven",
-        };
-    }
+
     RoutePolicy::RequireAny(&["admin:*"])
+}
+
+fn extract_client_ip<B>(req: &Request<B>) -> Option<String> {
+    if let Some(xff) = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(first.to_string());
+        }
+    }
+    if let Some(xri) = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = xri.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
 }
 
 pub async fn auth_middleware(
@@ -454,12 +493,24 @@ pub async fn auth_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Result<Response, AuthError> {
+    let client_ip = extract_client_ip(&req);
+
     if !state.config.auth.enabled {
+        req.extensions_mut().insert(RequestContext {
+            actor: None,
+            client_ip,
+            scopes: Vec::new(),
+        });
         return Ok(next.run(req).await);
     }
 
-    let policy = classify_route(req.uri().path());
+    let policy = classify_route(req.method(), req.uri().path());
     if matches!(policy, RoutePolicy::Public) {
+        req.extensions_mut().insert(RequestContext {
+            actor: None,
+            client_ip,
+            scopes: Vec::new(),
+        });
         return Ok(next.run(req).await);
     }
 
@@ -495,6 +546,21 @@ pub async fn auth_middleware(
             }
         }
     }
+
+    let ctx = if let Some(ref id) = identity {
+        RequestContext {
+            actor: Some(id.subject.clone()),
+            client_ip,
+            scopes: id.scopes.clone(),
+        }
+    } else {
+        RequestContext {
+            actor: None,
+            client_ip,
+            scopes: Vec::new(),
+        }
+    };
+    req.extensions_mut().insert(ctx);
 
     if let Some(id) = identity {
         req.extensions_mut().insert(id);

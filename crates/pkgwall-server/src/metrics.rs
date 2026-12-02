@@ -1,8 +1,12 @@
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::ServerState;
+
+const RSS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Returns the current process resident set size (RSS) in bytes using safe Rust.
 pub fn current_rss_bytes() -> Option<u64> {
@@ -48,6 +52,34 @@ pub fn current_rss_bytes() -> Option<u64> {
     }
 }
 
+/// Returns RSS bytes asynchronously, caching non-Linux subprocess probes for 5 seconds
+/// and running refreshes via `spawn_blocking` so the Tokio reactor is never stalled.
+pub async fn cached_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        current_rss_bytes()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        static CACHE: OnceLock<tokio::sync::Mutex<(Option<u64>, Option<Instant>)>> =
+            OnceLock::new();
+        let lock = CACHE.get_or_init(|| tokio::sync::Mutex::new((None, None)));
+        let mut guard = lock.lock().await;
+        if let Some(ts) = guard.1 {
+            if ts.elapsed() < RSS_CACHE_TTL {
+                return guard.0;
+            }
+        }
+        let refreshed = tokio::task::spawn_blocking(current_rss_bytes)
+            .await
+            .ok()
+            .flatten();
+        *guard = (refreshed, Some(Instant::now()));
+        refreshed
+    }
+}
+
 pub async fn metrics_handler(State(state): State<ServerState>) -> Response {
     if !state.config.observability.metrics_enabled {
         return (
@@ -56,7 +88,8 @@ pub async fn metrics_handler(State(state): State<ServerState>) -> Response {
         )
             .into_response();
     }
-    let body = state.telemetry.render_prometheus(current_rss_bytes());
+    let rss = cached_rss_bytes().await;
+    let body = state.telemetry.render_prometheus(rss);
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],

@@ -4,6 +4,23 @@ All notable changes to `pkgwall` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-02
+
+### Added
+- **Go Module Proxy (`/go`) & NuGet v3 (`/nuget`) adapters**: Full pull-through proxy, metadata firewall filtering, checksum/info caching, and Go sumdb forwarding.
+- **Hosted Private Registry Push (Phase 2)**: `PUT`/`POST` private package publishing across all 7 ecosystems (`npm`, `PyPI`, `Cargo`, `Maven`, `OCI`, `Go`, `NuGet`) gated by `server.enable_hosted_push` and `push:<ecosystem>` / `push:*` scopes.
+- **Keyless Sigstore Verification**: Fulcio X.509 certificate chain verification against `trusted_root_certs_pem`, SAN identity globbing, Fulcio OIDC issuer OID validation (`1.3.6.1.4.1.57264.1.1` / `.1.8`), and Rekor transparency log presence enforcement (`require_rekor_entry`).
+- **OCI Config Inspection & Referrers API**: Evaluates `org.opencontainers.image.created` / `.licenses` from OCI manifest annotations and config blobs, and supports OCI 1.1 `/v2/{repo}/referrers/{digest}` (`?artifactType=`).
+- **`pkgwall policy scan` CLI**: Pre-flight lockfile and SBOM scanner (`package-lock.json`, `pnpm-lock.yaml`, `uv.lock`, `requirements.txt`, `Cargo.lock`, `go.sum`, `go.mod`, `pom.xml`, `packages.lock.json`, CycloneDX JSON, SPDX JSON) with `--json` and `--sarif` export (exits `2` on block).
+- **Live Policy Hot-Reload & Webhooks**: `SIGHUP` handler in `pkgwall serve`, `POST /api/v1/policy/reload`, `POST /api/v1/policy/check-batch`, and HMAC-SHA256 (`X-Pkgwall-Signature-256`) webhook alerts.
+- **Enterprise Cloud/DB Hardening**: Postgres `rustls` TLS (`tls`, `ca_cert_path`, `sslmode=*`), AWS S3 `AWS_SESSION_TOKEN` (`x-amz-security-token`), and automatic GCE metadata token refresh for GCS.
+
+### Performance & Security
+- Single-pass 4-digest hashing in `StreamingProxy` (`commit_staged_file`) with immediate client EOF before CAS commit and async batched hit updates (`record_hits_batch`).
+- Concurrent SQLite WAL reader pool (4 readers + 1 serialized writer) and transactional atomic audit chain linking (`append_chained_audit_event`) with caller `client_ip` propagation.
+- Conditional `If-None-Match` (`304 Not Modified`) upstream revalidation, concurrent-follower SWR coalescing, bounded per-state metadata rewrite caches, recomputed ETags on filtered metadata, `FirewallEvaluator::evaluate_batch` N+1 elimination, and `TowerToHyperService` for TLS connections.
+- Background LRU disk-cap eviction wired into `pkgwall serve` (`storage.max_size_bytes`), paginated `verify_audit_chain`, streaming OSV `.zip` ingestion (`tempfile` + 500-row batches), O(1) cached `LocalBlobStore::total_bytes()`, non-blocking cached RSS probe, and strict PyPI upstream URL SSRF allowlist.
+
 ## [1.0.1] - 2026-11-28
 
 ### Added

@@ -3,7 +3,7 @@ use axum::Router;
 use hyper::body::Incoming;
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use hyper_util::service::TowerToHyperService;
 use pkgwall_core::{PkgwallConfig, PkgwallError, Result, TlsConfig};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -178,15 +178,16 @@ async fn serve_tls_loop(
                         }
                     };
                     let io = TokioIo::new(tls_stream);
-                    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                    let svc = tower::service_fn(move |mut req: Request<Incoming>| {
                         let mut router = router.clone();
                         req.extensions_mut().insert(ConnectInfo(peer_addr));
                         async move {
                             let req = req.map(axum::body::Body::new);
-                            tower::ServiceExt::oneshot(&mut router, req).await
+                            tower::Service::call(&mut router, req).await
                         }
                     });
-                    let builder = AutoConnBuilder::new(TokioExecutor::new());
+                    let service = TowerToHyperService::new(svc);
+                    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                     let conn = builder.serve_connection_with_upgrades(io, service);
                     tokio::pin!(conn);
 

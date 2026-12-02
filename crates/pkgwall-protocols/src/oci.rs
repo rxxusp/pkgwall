@@ -1,15 +1,19 @@
-use crate::{error_response, stream_fetch_response, ProtocolState};
+use crate::{
+    apply_caller_context, error_response, load_cached_artifact_bytes, stream_fetch_response,
+    ProtocolState,
+};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use base64::Engine as _;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use pkgwall_core::{
-    BlobDigest, ByteRange, Ecosystem, FetchRequest, FetchResponse, FetchResponseMeta,
-    PackageEvaluationInput, PkgwallError, UpstreamEndpointConfig,
+    BlobDigest, ByteRange, CacheStatus, Ecosystem, FetchRequest, FetchResponse, FetchResponseMeta,
+    PackageEvaluationInput, PkgwallError, RequestContext, UpstreamEndpointConfig,
 };
 use serde::Deserialize;
 use std::time::{Duration, Instant};
@@ -19,12 +23,20 @@ const OCI_API_VERSION: &str = "registry/2.0";
 const HEADER_API_VERSION: &str = "docker-distribution-api-version";
 const HEADER_CONTENT_DIGEST: &str = "docker-content-digest";
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONFIG_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
 pub fn router() -> Router<ProtocolState> {
     Router::new()
         .route("/", get(v2_ping).head(v2_ping_head))
-        .route("/{*tail}", get(handle_oci_route).head(handle_oci_route))
+        .route(
+            "/{*tail}",
+            get(handle_oci_route)
+                .head(handle_oci_route)
+                .post(handle_oci_write_route)
+                .patch(handle_oci_write_route)
+                .put(handle_oci_write_route),
+        )
 }
 
 pub(crate) async fn v2_ping() -> Response {
@@ -57,6 +69,9 @@ pub(crate) async fn v2_ping_head() -> Response {
 enum OciRoute {
     Manifest { repo: String, reference: String },
     Blob { repo: String, digest: String },
+    Referrers { repo: String, digest: String },
+    BlobUploadStart { repo: String },
+    BlobUploadSession { repo: String, uuid: String },
 }
 
 fn parse_oci_tail(tail: &str) -> std::result::Result<OciRoute, String> {
@@ -73,9 +88,22 @@ fn parse_oci_tail(tail: &str) -> std::result::Result<OciRoute, String> {
         return Err(format!("invalid OCI repository path: {tail}"));
     }
 
-    let last = segments[segments.len() - 1];
-    let kind = segments[segments.len() - 2];
-    let repo = segments[..segments.len() - 2].join("/");
+    let n = segments.len();
+    if n >= 4 && segments[n - 3] == "blobs" && segments[n - 2] == "uploads" {
+        return Ok(OciRoute::BlobUploadSession {
+            repo: segments[..n - 3].join("/"),
+            uuid: segments[n - 1].to_string(),
+        });
+    }
+    if segments[n - 2] == "blobs" && segments[n - 1] == "uploads" {
+        return Ok(OciRoute::BlobUploadStart {
+            repo: segments[..n - 2].join("/"),
+        });
+    }
+
+    let last = segments[n - 1];
+    let kind = segments[n - 2];
+    let repo = segments[..n - 2].join("/");
 
     match kind {
         "manifests" => Ok(OciRoute::Manifest {
@@ -83,6 +111,10 @@ fn parse_oci_tail(tail: &str) -> std::result::Result<OciRoute, String> {
             reference: last.to_string(),
         }),
         "blobs" => Ok(OciRoute::Blob {
+            repo,
+            digest: last.to_string(),
+        }),
+        "referrers" => Ok(OciRoute::Referrers {
             repo,
             digest: last.to_string(),
         }),
@@ -449,10 +481,19 @@ async fn resolve_bearer_token(
     Ok((cache_key, token))
 }
 
+fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
+    let q = raw_query?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
 async fn handle_oci_route(
     State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
     method: Method,
     Path(tail): Path<String>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let route = match parse_oci_tail(&tail) {
@@ -461,14 +502,93 @@ async fn handle_oci_route(
             return oci_error_response(StatusCode::NOT_FOUND, "NAME_UNKNOWN", &msg, None);
         }
     };
+    let caller_ref = caller.as_ref().map(|Extension(c)| c);
 
     match route {
         OciRoute::Manifest { repo, reference } => {
-            handle_manifest(&state, method, &repo, &reference, &headers).await
+            handle_manifest(&state, caller_ref, method, &repo, &reference, &headers).await
         }
         OciRoute::Blob { repo, digest } => {
             handle_blob(&state, method, &repo, &digest, &headers).await
         }
+        OciRoute::Referrers { repo, digest } => {
+            let artifact_type = query_param(raw_query.as_deref(), "artifactType");
+            handle_referrers(
+                &state,
+                method,
+                &repo,
+                &digest,
+                artifact_type.as_deref(),
+                &headers,
+            )
+            .await
+        }
+        OciRoute::BlobUploadStart { .. } | OciRoute::BlobUploadSession { .. } => {
+            oci_error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "UNSUPPORTED",
+                "method not allowed for upload endpoint",
+                None,
+            )
+        }
+    }
+}
+
+async fn handle_oci_write_route(
+    State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
+    method: Method,
+    Path(tail): Path<String>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let route = match parse_oci_tail(&tail) {
+        Ok(r) => r,
+        Err(msg) => {
+            return oci_error_response(StatusCode::NOT_FOUND, "NAME_UNKNOWN", &msg, None);
+        }
+    };
+    let caller_ref = caller.as_ref().map(|Extension(c)| c);
+    let digest_q = query_param(raw_query.as_deref(), "digest");
+
+    match (method.clone(), route) {
+        (Method::POST, OciRoute::BlobUploadStart { repo }) => {
+            crate::hosted::handle_oci_blob_upload_start(
+                &state,
+                &repo,
+                digest_q.as_deref(),
+                body,
+                caller_ref,
+            )
+            .await
+        }
+        (Method::PATCH, OciRoute::BlobUploadSession { repo, uuid }) => {
+            crate::hosted::handle_oci_blob_upload_patch(&state, &repo, &uuid, body).await
+        }
+        (Method::PUT, OciRoute::BlobUploadSession { repo, uuid }) => {
+            crate::hosted::handle_oci_blob_upload_put(
+                &state,
+                &repo,
+                &uuid,
+                digest_q.as_deref(),
+                body,
+                caller_ref,
+            )
+            .await
+        }
+        (Method::PUT, OciRoute::Manifest { repo, reference }) => {
+            crate::hosted::handle_oci_manifest_put(
+                &state, &repo, &reference, &headers, body, caller_ref,
+            )
+            .await
+        }
+        _ => oci_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "UNSUPPORTED",
+            &format!("unsupported write method {method} on OCI endpoint"),
+            None,
+        ),
     }
 }
 
@@ -581,39 +701,95 @@ async fn fetch_manifest_with_auth(
 
 async fn handle_manifest(
     state: &ProtocolState,
+    caller: Option<&RequestContext>,
     method: Method,
     repo: &str,
     reference: &str,
     headers: &HeaderMap,
 ) -> Response {
+    let manifest_cache_path = format!("oci/{repo}/manifests/{reference}");
     let (registry_base, registry_cfg, upstream_repo) = resolve_registry(state, repo);
     let upstream_url = format!("{registry_base}/v2/{upstream_repo}/manifests/{reference}");
 
-    let mut req = match build_manifest_request(
-        state,
-        repo,
-        reference,
-        &upstream_url,
-        headers,
-        registry_cfg,
-    ) {
-        Ok(r) => r,
-        Err(resp) => return *resp,
-    };
-
-    let (meta, maybe_bytes) =
-        match fetch_manifest_with_auth(state, &method, &mut req, registry_cfg).await {
+    let (meta, maybe_bytes, expected_digest_from_req) = if let Some((art, bytes)) =
+        load_cached_artifact_bytes(
+            state,
+            Ecosystem::Oci,
+            &manifest_cache_path,
+            MAX_MANIFEST_BYTES,
+        )
+        .await
+    {
+        if art.expires_at.is_none() {
+            let meta = FetchResponseMeta {
+                status: 200,
+                content_type: art.content_type,
+                content_length: Some(bytes.len() as u64),
+                total_size: Some(bytes.len() as u64),
+                range_resolved: None,
+                etag: Some(format!("\"{}\"", art.digest.prefixed())),
+                cache_status: CacheStatus::Hit,
+                digest: Some(art.digest.clone()),
+                extra_headers: HeaderMap::new(),
+            };
+            let body_opt = if method == Method::HEAD {
+                None
+            } else {
+                Some(bytes)
+            };
+            (meta, body_opt, Some(art.digest))
+        } else {
+            let mut req = match build_manifest_request(
+                state,
+                repo,
+                reference,
+                &upstream_url,
+                headers,
+                registry_cfg,
+            ) {
+                Ok(r) => r,
+                Err(resp) => return *resp,
+            };
+            let exp = req.expected_digest.clone();
+            let (m, b) =
+                match fetch_manifest_with_auth(state, &method, &mut req, registry_cfg).await {
+                    Ok(res) => res,
+                    Err(resp) => return *resp,
+                };
+            (m, b, exp)
+        }
+    } else {
+        let mut req = match build_manifest_request(
+            state,
+            repo,
+            reference,
+            &upstream_url,
+            headers,
+            registry_cfg,
+        ) {
+            Ok(r) => r,
+            Err(resp) => return *resp,
+        };
+        let exp = req.expected_digest.clone();
+        let (m, b) = match fetch_manifest_with_auth(state, &method, &mut req, registry_cfg).await {
             Ok(res) => res,
             Err(resp) => return *resp,
         };
+        (m, b, exp)
+    };
 
     let computed_digest = match &maybe_bytes {
         Some(bytes) => Some(BlobDigest::from_bytes(bytes)),
-        None => meta.digest.clone().or(req.expected_digest.clone()),
+        None => meta.digest.clone().or(expected_digest_from_req),
     };
 
     let mut eval_input = PackageEvaluationInput::new(Ecosystem::Oci, repo, reference);
     eval_input.digest = computed_digest.as_ref().map(BlobDigest::prefixed);
+    apply_caller_context(&mut eval_input, caller);
+
+    if let Some(ref bytes) = maybe_bytes {
+        enrich_eval_from_manifest(state, repo, bytes, headers, registry_cfg, &mut eval_input).await;
+    }
 
     let decision = match state.firewall.evaluate(&eval_input).await {
         Ok(d) => d,
@@ -679,6 +855,217 @@ async fn handle_manifest(
         }
     };
 
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn enrich_eval_from_manifest(
+    state: &ProtocolState,
+    repo: &str,
+    manifest_bytes: &[u8],
+    headers: &HeaderMap,
+    registry_cfg: Option<&UpstreamEndpointConfig>,
+    eval_input: &mut PackageEvaluationInput,
+) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(manifest_bytes) else {
+        return;
+    };
+
+    if let Some(ann) = val.get("annotations").and_then(|v| v.as_object()) {
+        if let Some(created) = ann
+            .get("org.opencontainers.image.created")
+            .and_then(|v| v.as_str())
+        {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(created) {
+                eval_input.published_at = Some(dt.with_timezone(&Utc));
+            }
+        }
+        if let Some(lic) = ann
+            .get("org.opencontainers.image.licenses")
+            .and_then(|v| v.as_str())
+        {
+            let trimmed = lic.trim();
+            if !trimmed.is_empty() {
+                eval_input.license = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let policy = state.firewall.policy();
+    let need_config = (policy.quarantine.enabled && eval_input.published_at.is_none())
+        || (policy.license.enabled && eval_input.license.is_none());
+    if !need_config {
+        return;
+    }
+
+    let Some(cfg_obj) = val.get("config").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let size = cfg_obj.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    if size == 0 || size > MAX_CONFIG_BLOB_BYTES as u64 {
+        return;
+    }
+    let Some(cfg_digest_str) = cfg_obj.get("digest").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Ok(cfg_digest) = BlobDigest::from_hex(cfg_digest_str) else {
+        return;
+    };
+
+    let cache_path = format!("oci/{repo}/blobs/{}", cfg_digest.prefixed());
+    let cfg_bytes = if let Some((_art, cached)) =
+        load_cached_artifact_bytes(state, Ecosystem::Oci, &cache_path, MAX_CONFIG_BLOB_BYTES).await
+    {
+        cached
+    } else {
+        let (registry_base, _, upstream_repo) = resolve_registry(state, repo);
+        let cfg_url = format!(
+            "{registry_base}/v2/{upstream_repo}/blobs/{}",
+            cfg_digest.prefixed()
+        );
+        let mut req = FetchRequest::new(Ecosystem::Oci, &cache_path, cfg_url, repo);
+        req.expected_digest = Some(cfg_digest);
+        req.is_immutable_blob = true;
+        req.metadata_ttl_secs = None;
+        req.default_content_type = "application/vnd.oci.image.config.v1+json".to_string();
+        if let Some(auth) = headers.get(header::AUTHORIZATION) {
+            req.headers.insert(header::AUTHORIZATION, auth.clone());
+        }
+        apply_registry_auth(&mut req.headers, registry_cfg);
+        match state.proxy.fetch_bytes(req, MAX_CONFIG_BLOB_BYTES).await {
+            Ok((_, bytes)) => bytes,
+            Err(_) => return,
+        }
+    };
+
+    let Ok(cfg_val) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes) else {
+        return;
+    };
+    if eval_input.published_at.is_none() {
+        if let Some(created) = cfg_val.get("created").and_then(|v| v.as_str()) {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(created) {
+                eval_input.published_at = Some(dt.with_timezone(&Utc));
+            }
+        }
+    }
+    if eval_input.license.is_none() {
+        if let Some(lic) = cfg_val
+            .pointer("/config/Labels/org.opencontainers.image.licenses")
+            .and_then(|v| v.as_str())
+        {
+            let trimmed = lic.trim();
+            if !trimmed.is_empty() {
+                eval_input.license = Some(trimmed.to_string());
+            }
+        }
+    }
+}
+
+async fn handle_referrers(
+    state: &ProtocolState,
+    method: Method,
+    repo: &str,
+    digest_str: &str,
+    artifact_type: Option<&str>,
+    headers: &HeaderMap,
+) -> Response {
+    let Ok(digest) = BlobDigest::from_hex(digest_str) else {
+        return oci_error_response(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            &format!("invalid referrer subject digest: {digest_str}"),
+            None,
+        );
+    };
+    let normalized_digest = digest.prefixed();
+
+    let mut manifests: Vec<serde_json::Value> = Vec::new();
+    let mut seen_digests = std::collections::HashSet::new();
+
+    if let Some(local) = state
+        .oci_referrers
+        .get(&(repo.to_string(), normalized_digest.clone()))
+    {
+        for desc in local.value() {
+            seen_digests.insert(desc.digest.clone());
+            if let Ok(val) = serde_json::to_value(desc) {
+                manifests.push(val);
+            }
+        }
+    }
+
+    if !is_airgapped(state) {
+        let (registry_base, registry_cfg, upstream_repo) = resolve_registry(state, repo);
+        let upstream_url =
+            format!("{registry_base}/v2/{upstream_repo}/referrers/{normalized_digest}");
+        let mut req = FetchRequest::new(
+            Ecosystem::Oci,
+            format!("oci/{repo}/referrers/{normalized_digest}"),
+            upstream_url,
+            repo,
+        );
+        req.is_immutable_blob = false;
+        req.metadata_ttl_secs = Some(state.config.upstreams.oci.manifest_ttl_secs);
+        req.stale_while_revalidate_secs = state.config.upstreams.oci.stale_while_revalidate_secs;
+        req.default_content_type = "application/vnd.oci.image.index.v1+json".to_string();
+        if let Some(auth) = headers.get(header::AUTHORIZATION) {
+            req.headers.insert(header::AUTHORIZATION, auth.clone());
+        }
+        apply_registry_auth(&mut req.headers, registry_cfg);
+
+        if let Ok((_, raw_bytes)) = state.proxy.fetch_bytes(req, MAX_MANIFEST_BYTES).await {
+            if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+                if let Some(arr) = doc.get("manifests").and_then(|v| v.as_array()) {
+                    for desc in arr {
+                        let d = desc.get("digest").and_then(|v| v.as_str());
+                        if d.is_none_or(|s| seen_digests.insert(s.to_string())) {
+                            manifests.push(desc.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(filter_type) = artifact_type {
+        manifests.retain(|m| m.get("artifactType").and_then(|v| v.as_str()) == Some(filter_type));
+    }
+
+    let index_json = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": manifests,
+    });
+    let Ok(body_bytes) = serde_json::to_vec(&index_json) else {
+        return oci_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "UNKNOWN",
+            "failed to serialize OCI referrers index",
+            None,
+        );
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/vnd.oci.image.index.v1+json",
+        )
+        .header(header::CONTENT_LENGTH, body_bytes.len().to_string())
+        .header(HeaderName::from_static(HEADER_API_VERSION), OCI_API_VERSION);
+    if artifact_type.is_some() {
+        builder = builder.header(
+            HeaderName::from_static("oci-filters-applied"),
+            "artifactType",
+        );
+    }
+
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(body_bytes)
+    };
     builder
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -1348,8 +1735,8 @@ mod tests {
             })
         }
 
-        fn policy(&self) -> &PolicyConfig {
-            &self.policy
+        fn policy(&self) -> std::sync::Arc<PolicyConfig> {
+            std::sync::Arc::new(self.policy.clone())
         }
     }
 

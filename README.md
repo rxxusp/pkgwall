@@ -6,9 +6,9 @@
 [![Security](https://github.com/rxxusp/pkgwall/actions/workflows/security.yml/badge.svg)](https://github.com/rxxusp/pkgwall/actions/workflows/security.yml)
 [![Release](https://github.com/rxxusp/pkgwall/actions/workflows/release.yml/badge.svg)](https://github.com/rxxusp/pkgwall/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/release-v1.0.1-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.1.0-brightgreen.svg)](CHANGELOG.md)
 
-`pkgwall` drops in front of public registries—or your existing Artifactory/Nexus instance—in 15 minutes with **zero migration required on Day 1**. It proxies and caches **OCI / Docker Registry v2, npm, PyPI, Cargo sparse index, and Maven 2** at `~12 MiB` idle RSS with a built-in Policy-as-Code supply-chain firewall (72h release cooldown + OSV/OpenSSF malware blocking + Sigstore provenance + SPDX licenses), tamper-evident hash-chained auditing, SARIF/CSV/NDJSON exports, live `ratatui` TUI, and true zero-outbound air-gapped mirror mode.
+`pkgwall` drops in front of public registries—or your existing Artifactory/Nexus instance—in 15 minutes with **zero migration required on Day 1**. It proxies, caches, and optionally hosts private artifacts across **OCI / Docker Registry v2, npm, PyPI, Cargo sparse index, Maven 2, Go Module Proxy (`GOPROXY`), and NuGet v3** at `~12 MiB` idle RSS with a built-in Policy-as-Code supply-chain firewall (72h release cooldown + OSV/OpenSSF malware blocking + Keyless Sigstore Fulcio/OIDC/PEP 740 provenance + SPDX licenses + `pkgwall policy scan` lockfile/SBOM preflight), live policy hot-reload, HMAC webhooks, tamper-evident hash-chained auditing, SARIF/CSV/NDJSON exports, live `ratatui` TUI, and true zero-outbound air-gapped mirror mode.
 
 ---
 
@@ -37,7 +37,7 @@ pkgwall serve --config pkgwall.toml
 | **Cargo (`.cargo/config.toml`)** | `[source.crates-io]` `replace-with = "pkgwall"`<br>`[source.pkgwall]` `registry = "sparse+http://127.0.0.1:8080/cargo/index/"` |
 | **Maven (`settings.xml`)** | `<mirrors><mirror><id>pkgwall</id><mirrorOf>*</mirrorOf>`<br>`<url>http://127.0.0.1:8080/maven</url></mirror></mirrors>` |
 | **Docker (`daemon.json`)** | `{"registry-mirrors":["http://127.0.0.1:8080"],`<br>`"insecure-registries":["http://127.0.0.1:8080"]}` |
-| **GitHub Actions / GitLab CI** | Service `ghcr.io/rxxusp/pkgwall:1.0.1` + `NPM_CONFIG_REGISTRY` / `PIP_INDEX_URL` → [`docs/quickstart.md`](docs/quickstart.md) |
+| **GitHub Actions / GitLab CI** | Service `ghcr.io/rxxusp/pkgwall:1.1.0` + `NPM_CONFIG_REGISTRY` / `PIP_INDEX_URL` → [`docs/quickstart.md`](docs/quickstart.md) |
 
 ---
 
@@ -74,7 +74,7 @@ irm https://github.com/rxxusp/pkgwall/releases/latest/download/install.ps1 | iex
 cargo install --git https://github.com/rxxusp/pkgwall pkgwall-cli
 
 # Multi-arch distroless container image (linux/amd64 & linux/arm64, Cosign-signed)
-docker pull ghcr.io/rxxusp/pkgwall:1.0.1
+docker pull ghcr.io/rxxusp/pkgwall:1.1.0
 ```
 
 ---
@@ -177,7 +177,7 @@ gh attestation verify pkgwall-x86_64-unknown-linux-musl.tar.gz --repo rxxusp/pkg
 cosign verify \
   --certificate-identity-regexp "^https://github.com/rxxusp/pkgwall/.github/workflows/release.yml@" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  ghcr.io/rxxusp/pkgwall:1.0.1
+  ghcr.io/rxxusp/pkgwall:1.1.0
 ```
 
 ---
@@ -194,11 +194,11 @@ cosign verify \
 
 ## Documentation
 
-- [`docs/quickstart.md`](docs/quickstart.md) — 15-minute drop-in wedge setup (all 5 ecosystems + GitHub Actions / GitLab CI / AI agents)
+- [`docs/quickstart.md`](docs/quickstart.md) — 15-minute drop-in wedge setup + GitHub Actions / GitLab CI / AI agents
 - [`docs/migration.md`](docs/migration.md) — Phased migration from JFrog Artifactory and Sonatype Nexus Pro (`pkgwall migrate`)
 - [`docs/architecture.md`](docs/architecture.md) — Workspace architecture, streaming tee pipeline, CAS layout, and FIPS-ready TLS boundary
 - [`docs/configuration.md`](docs/configuration.md) — Complete `pkgwall.toml` and `policy.toml` reference
-- [`docs/protocols.md`](docs/protocols.md) — Detailed protocol & client guides (OCI/Docker, npm, PyPI, Cargo, Maven 2)
+- [`docs/protocols.md`](docs/protocols.md) — Detailed protocol & client guides (OCI/Docker, npm, PyPI, Cargo, Maven 2, Go, NuGet)
 - [`docs/airgapped.md`](docs/airgapped.md) — Offline mirror export/import and air-gapped advisory feed runbook
 - [`SECURITY.md`](SECURITY.md) — Cosign/SBOM/SLSA release verification and vulnerability disclosure
 

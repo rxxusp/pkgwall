@@ -1,14 +1,16 @@
 # Protocol Adapters & Client Configuration
 
-`pkgwall` serves all five package protocols from a single HTTP/HTTPS listener.
+`pkgwall` serves all seven package protocols from a single HTTP/HTTPS listener.
 
 | Ecosystem | Base Path | Upstream Default | Required Scope (when auth enabled) |
 | --- | --- | --- | --- |
-| OCI / Docker Registry v2 | `/v2` | `https://registry-1.docker.io` | `pull:oci` or `pull:*` |
-| npm | `/npm` | `https://registry.npmjs.org` | `pull:npm` or `pull:*` |
-| PyPI (PEP 503 / 691) | `/pypi` | `https://pypi.org` | `pull:pypi` or `pull:*` |
-| Cargo Sparse Index | `/cargo` | `https://index.crates.io` | `pull:cargo` or `pull:*` |
-| Maven 2 | `/maven` | `https://repo1.maven.org/maven2` | `pull:maven` or `pull:*` |
+| OCI / Docker Registry v2 | `/v2` | `https://registry-1.docker.io` | `pull:oci` / `push:oci` or `pull:*` / `push:*` |
+| npm | `/npm` | `https://registry.npmjs.org` | `pull:npm` / `push:npm` or `pull:*` / `push:*` |
+| PyPI (PEP 503 / 691) | `/pypi` | `https://pypi.org` | `pull:pypi` / `push:pypi` or `pull:*` / `push:*` |
+| Cargo Sparse Index | `/cargo` | `https://index.crates.io` | `pull:cargo` / `push:cargo` or `pull:*` / `push:*` |
+| Maven 2 | `/maven` | `https://repo1.maven.org/maven2` | `pull:maven` / `push:maven` or `pull:*` / `push:*` |
+| Go Module Proxy (`GOPROXY`) | `/go` | `https://proxy.golang.org` | `pull:go` / `push:go` or `pull:*` / `push:*` |
+| NuGet v3 | `/nuget` | `https://api.nuget.org/v3/index.json` | `pull:nuget` / `push:nuget` or `pull:*` / `push:*` |
 
 Every streamed artifact response includes diagnostic headers:
 - `X-Pkgwall-Cache`: `HIT`, `MISS`, `STALE`, or `BYPASS`
@@ -95,6 +97,23 @@ Configure `~/.m2/settings.xml`:
 </settings>
 ```
 
+## 6. Go Module Proxy (`/go`)
+
+Configure Go:
+
+```bash
+export GOPROXY="http://localhost:8080/go,direct"
+export GOSUMDB="sum.golang.org http://localhost:8080/go/sumdb/sum.golang.org"
+```
+
+## 7. NuGet v3 (`/nuget`)
+
+Add source to `nuget.config` or via CLI:
+
+```bash
+dotnet nuget add source http://localhost:8080/nuget/v3/index.json -n pkgwall
+```
+
 ---
 
 ## Operational & Admin Endpoints
@@ -107,3 +126,5 @@ Configure `~/.m2/settings.xml`:
 - `GET /api/v1/audit/verify` — Verify the tamper-evident SHA-256 audit hash chain
 - `GET/POST /api/v1/waivers` & `DELETE /api/v1/waivers/{id}` — Manage audited waivers
 - `POST /api/v1/policy/check` — Dry-run policy evaluation for a `PackageEvaluationInput` JSON payload
+- `POST /api/v1/policy/check-batch` — Batch policy evaluation for up to 10,000 packages
+- `POST /api/v1/policy/reload` — Live reload policy from disk (`config_path`) or request JSON body

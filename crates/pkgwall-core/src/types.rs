@@ -19,15 +19,19 @@ pub enum Ecosystem {
     Pypi,
     Cargo,
     Maven,
+    Go,
+    Nuget,
 }
 
 impl Ecosystem {
-    pub const ALL: [Ecosystem; 5] = [
+    pub const ALL: [Ecosystem; 7] = [
         Ecosystem::Oci,
         Ecosystem::Npm,
         Ecosystem::Pypi,
         Ecosystem::Cargo,
         Ecosystem::Maven,
+        Ecosystem::Go,
+        Ecosystem::Nuget,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -37,6 +41,8 @@ impl Ecosystem {
             Self::Pypi => "pypi",
             Self::Cargo => "cargo",
             Self::Maven => "maven",
+            Self::Go => "go",
+            Self::Nuget => "nuget",
         }
     }
 
@@ -48,6 +54,8 @@ impl Ecosystem {
             Self::Pypi => "PyPI",
             Self::Cargo => "crates.io",
             Self::Maven => "Maven",
+            Self::Go => "Go",
+            Self::Nuget => "NuGet",
         }
     }
 
@@ -58,6 +66,8 @@ impl Ecosystem {
             "crates.io" | "cargo" => Some(Self::Cargo),
             "maven" => Some(Self::Maven),
             "oci" | "docker" | "container" => Some(Self::Oci),
+            "go" | "golang" => Some(Self::Go),
+            "nuget" => Some(Self::Nuget),
             _ => None,
         }
     }
@@ -79,6 +89,8 @@ impl FromStr for Ecosystem {
             "pypi" | "python" => Ok(Self::Pypi),
             "cargo" | "crates" | "crates.io" => Ok(Self::Cargo),
             "maven" | "maven2" => Ok(Self::Maven),
+            "go" | "golang" | "goproxy" => Ok(Self::Go),
+            "nuget" | "dotnet" => Ok(Self::Nuget),
             other => Err(PkgwallError::BadRequest(format!(
                 "unknown ecosystem: {other}"
             ))),
@@ -166,6 +178,24 @@ pub struct BlobMeta {
     pub md5: Option<String>,
     pub sha512: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Precomputed digests and byte length collected during a single streaming pass.
+#[derive(Debug, Clone)]
+pub struct StagedHashes {
+    pub digest: BlobDigest,
+    pub size: u64,
+    pub sha1: String,
+    pub md5: String,
+    pub sha512: String,
+}
+
+/// Authenticated caller metadata propagated from HTTP middleware to protocol handlers.
+#[derive(Debug, Clone, Default)]
+pub struct RequestContext {
+    pub actor: Option<String>,
+    pub client_ip: Option<String>,
+    pub scopes: Vec<String>,
 }
 
 /// Inclusive byte range (`Range: bytes=start-end`).
@@ -560,34 +590,31 @@ impl AuditEvent {
     pub const GENESIS_HASH: &'static str =
         "0000000000000000000000000000000000000000000000000000000000000000";
 
-    /// Computes canonical SHA-256 hash chaining `prev_hash` and all immutable event fields.
+    /// Computes canonical SHA-256 hash chaining `prev_hash` and all immutable event fields
+    /// using length-prefixed framing to prevent delimiter ambiguity.
     pub fn compute_hash(&self) -> String {
+        fn update_field(hasher: &mut Sha256, value: &str) {
+            hasher.update(value.len().to_string().as_bytes());
+            hasher.update(b":");
+            hasher.update(value.as_bytes());
+            hasher.update(b"|");
+        }
+
         let mut hasher = Sha256::new();
-        hasher.update(self.prev_hash.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.id.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.timestamp.to_rfc3339().as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.ecosystem.as_str().as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.package_name.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.version.as_deref().unwrap_or("").as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.action.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.outcome.as_str().as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.rule_ids.join(",").as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.reason.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.actor.as_deref().unwrap_or("").as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.waiver_id.as_deref().unwrap_or("").as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.digest.as_deref().unwrap_or("").as_bytes());
+        update_field(&mut hasher, &self.prev_hash);
+        update_field(&mut hasher, &self.id);
+        update_field(&mut hasher, &self.timestamp.to_rfc3339());
+        update_field(&mut hasher, self.ecosystem.as_str());
+        update_field(&mut hasher, &self.package_name);
+        update_field(&mut hasher, self.version.as_deref().unwrap_or(""));
+        update_field(&mut hasher, &self.action);
+        update_field(&mut hasher, self.outcome.as_str());
+        update_field(&mut hasher, &self.rule_ids.join(","));
+        update_field(&mut hasher, &self.reason);
+        update_field(&mut hasher, self.actor.as_deref().unwrap_or(""));
+        update_field(&mut hasher, self.client_ip.as_deref().unwrap_or(""));
+        update_field(&mut hasher, self.waiver_id.as_deref().unwrap_or(""));
+        update_field(&mut hasher, self.digest.as_deref().unwrap_or(""));
         hex::encode(hasher.finalize())
     }
 }

@@ -22,6 +22,7 @@ pkgwall init --output pkgwall.toml --policy-output policy.toml
 | `stream_chunk_size` | usize | `65536` | Streaming buffer size in bytes (64 KiB) |
 | `max_concurrent_streams` | usize | `256` | Maximum concurrent upstream transfers |
 | `upstream_timeout_secs` | u64 | `30` | Upstream connect and response-header timeout |
+| `enable_hosted_push` | bool | `true` | Enables Phase-2 private registry push endpoints (`PUT`/`POST`) across all 7 ecosystems |
 
 ### `[server.tls]` (Optional HTTPS / mTLS)
 
@@ -93,6 +94,8 @@ Configure upstream registries, metadata cache TTLs, and optional upstream auth:
 - `[upstreams.pypi]`: `url` (default `https://pypi.org`)
 - `[upstreams.cargo]`: `index_url` (`https://index.crates.io`), `dl_url` (`https://static.crates.io/crates`)
 - `[upstreams.maven]`: `url` (default `https://repo1.maven.org/maven2`)
+- `[upstreams.go]`: `url` (default `https://proxy.golang.org`), `sumdb_url` (`https://sum.golang.org`)
+- `[upstreams.nuget]`: `url` (`https://api.nuget.org/v3/index.json`), `flatcontainer_url`, `registration_url`
 
 ### `[auth]`
 
@@ -115,7 +118,7 @@ sha256_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 scopes = ["pull:npm"]
 ```
 
-Supported scopes: `pull:*`, `pull:oci`, `pull:npm`, `pull:pypi`, `pull:cargo`, `pull:maven`, `admin:*`, `admin:waiver`, `admin:audit`, `admin:policy`, `metrics:read`, `*`.
+Supported scopes: `pull:*`, `pull:oci`, `pull:npm`, `pull:pypi`, `pull:cargo`, `pull:maven`, `pull:go`, `pull:nuget`, `push:*`, `push:oci`, `push:npm`, `push:pypi`, `push:cargo`, `push:maven`, `push:go`, `push:nuget`, `admin:*`, `admin:waiver`, `admin:audit`, `admin:policy`, `metrics:read`, `*`.
 
 ### `[observability]`
 
@@ -158,6 +161,11 @@ enabled = false
 mode = "warn"  # "warn" | "block"
 require_ecosystems = ["npm", "pypi"]
 allow_unsigned = []
+# Keyless Sigstore (Fulcio + OIDC + Rekor) verification:
+# trusted_root_certs_pem = ["/etc/pkgwall/fulcio-root.pem"]
+# allowed_oidc_issuers = ["https://token.actions.githubusercontent.com"]
+# allowed_identities = ["https://github.com/my-org/*"]
+# require_rekor_entry = false
 
 [license]
 enabled = false
@@ -165,4 +173,10 @@ allow = []
 deny = ["AGPL-3.0-only", "GPL-3.0-only"]
 require_known = false
 action = "block"
+
+[webhooks]
+enabled = false
+urls = ["https://siem.example.com/pkgwall-hook"]
+# secret = "hmac-sha256-signing-secret"
+outcomes = ["block", "quarantine"]
 ```

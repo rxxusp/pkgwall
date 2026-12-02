@@ -1,6 +1,9 @@
-use crate::{error_response, stream_fetch_response, ProtocolState};
+use crate::{
+    apply_caller_context, compute_etag, error_response, etag_matches, load_cached_artifact_bytes,
+    stream_fetch_response, CachedRewrittenMeta, ProtocolState,
+};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -12,7 +15,7 @@ use chrono::Utc;
 use percent_encoding::percent_decode_str;
 use pkgwall_core::{
     BlobDigest, ByteRange, CacheStatus, Ecosystem, FetchRequest, FetchResponseMeta,
-    PackageEvaluationInput, PkgwallConfig, PkgwallError,
+    PackageEvaluationInput, PkgwallConfig, PkgwallError, RequestContext,
 };
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
@@ -24,9 +27,10 @@ const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
 
 /// Builds the Maven 2 repository router (mounted under `/maven`).
 pub fn router() -> Router<ProtocolState> {
-    Router::new()
-        .route("/", get(root_bad_request))
-        .route("/{*path}", get(handle_maven_request))
+    Router::new().route("/", get(root_bad_request)).route(
+        "/{*path}",
+        get(handle_maven_request).put(handle_maven_put_route),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +78,25 @@ pub(crate) async fn root_bad_request() -> Response {
     ))
 }
 
+async fn handle_maven_put_route(
+    State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
+    Path(raw_path): Path<String>,
+    body: Body,
+) -> Response {
+    crate::hosted::handle_maven_put(
+        &state,
+        &raw_path,
+        body,
+        caller.as_ref().map(|Extension(c)| c),
+    )
+    .await
+}
+
 /// Catch-all Maven 2 `GET` / `HEAD` handler.
 async fn handle_maven_request(
     State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
     method: Method,
     headers: HeaderMap,
     Path(raw_path): Path<String>,
@@ -94,6 +114,7 @@ async fn handle_maven_request(
     let upstream_headers = build_maven_upstream_headers(&state.config, &headers);
     let upstream_base = state.config.upstreams.maven.url.trim_end_matches('/');
     let upstream_url = format!("{upstream_base}/{clean_path}");
+    let caller_ref = caller.as_ref().map(|Extension(c)| c);
 
     match kind {
         MavenPathKind::Checksum { base_path, kind } => {
@@ -111,6 +132,7 @@ async fn handle_maven_request(
         MavenPathKind::Metadata => {
             serve_metadata(
                 state,
+                caller_ref,
                 method,
                 &headers,
                 &clean_path,
@@ -127,6 +149,7 @@ async fn handle_maven_request(
         } => {
             serve_artifact(
                 state,
+                caller_ref,
                 method,
                 &headers,
                 &clean_path,
@@ -332,6 +355,7 @@ async fn serve_checksum(
 
 async fn serve_metadata(
     state: ProtocolState,
+    caller: Option<&RequestContext>,
     method: Method,
     headers: &HeaderMap,
     clean_path: &str,
@@ -343,31 +367,82 @@ async fn serve_metadata(
         .clone()
         .unwrap_or_else(|| "maven-metadata".to_string());
 
-    let mut req = FetchRequest::new(Ecosystem::Maven, clean_path, upstream_url, pkg_name);
-    req.headers = upstream_headers;
-    req.is_immutable_blob = false;
-    req.metadata_ttl_secs = Some(state.config.upstreams.maven.metadata_ttl_secs);
-    req.stale_while_revalidate_secs = state.config.upstreams.maven.stale_while_revalidate_secs;
-    req.default_content_type = "application/xml; charset=utf-8".to_string();
-
-    let (meta, raw_xml) = match state.proxy.fetch_bytes(req, MAX_METADATA_BYTES).await {
-        Ok(res) => res,
-        Err(e) => return error_response(e),
-    };
-
-    let (filtered_xml, modified) =
-        match filter_maven_metadata_xml(&state, &raw_xml, fallback_gav.as_deref()).await {
+    let (meta, raw_xml) = if let Some((art, bytes)) =
+        load_cached_artifact_bytes(&state, Ecosystem::Maven, clean_path, MAX_METADATA_BYTES).await
+    {
+        if art.expires_at.is_none() {
+            let meta = FetchResponseMeta {
+                status: 200,
+                content_type: art.content_type,
+                content_length: Some(bytes.len() as u64),
+                total_size: Some(bytes.len() as u64),
+                range_resolved: None,
+                etag: Some(compute_etag(&bytes)),
+                cache_status: CacheStatus::Hit,
+                digest: Some(art.digest),
+                extra_headers: HeaderMap::new(),
+            };
+            (meta, bytes)
+        } else {
+            let mut req = FetchRequest::new(Ecosystem::Maven, clean_path, upstream_url, pkg_name);
+            req.headers = upstream_headers;
+            req.is_immutable_blob = false;
+            req.metadata_ttl_secs = Some(state.config.upstreams.maven.metadata_ttl_secs);
+            req.stale_while_revalidate_secs =
+                state.config.upstreams.maven.stale_while_revalidate_secs;
+            req.default_content_type = "application/xml; charset=utf-8".to_string();
+            match state.proxy.fetch_bytes(req, MAX_METADATA_BYTES).await {
+                Ok(res) => res,
+                Err(e) => return error_response(e),
+            }
+        }
+    } else {
+        let mut req = FetchRequest::new(Ecosystem::Maven, clean_path, upstream_url, pkg_name);
+        req.headers = upstream_headers;
+        req.is_immutable_blob = false;
+        req.metadata_ttl_secs = Some(state.config.upstreams.maven.metadata_ttl_secs);
+        req.stale_while_revalidate_secs = state.config.upstreams.maven.stale_while_revalidate_secs;
+        req.default_content_type = "application/xml; charset=utf-8".to_string();
+        match state.proxy.fetch_bytes(req, MAX_METADATA_BYTES).await {
             Ok(res) => res,
             Err(e) => return error_response(e),
-        };
-
-    let etag = if !modified {
-        meta.etag
-            .clone()
-            .unwrap_or_else(|| compute_etag(&filtered_xml))
-    } else {
-        compute_etag(&filtered_xml)
+        }
     };
+
+    let policy_gen = state.firewall.policy_generation();
+    let raw_digest_hex = meta
+        .digest
+        .as_ref()
+        .map(|d| d.hex().to_string())
+        .unwrap_or_else(|| BlobDigest::from_bytes(&raw_xml).hex().to_string());
+    let rewrite_key = format!("maven:{clean_path}:{policy_gen}:{raw_digest_hex}");
+
+    let (filtered_xml, etag) =
+        if let Some(cached) = state.rewritten_meta_cache.get(&rewrite_key) {
+            (cached.payload.clone(), cached.etag.clone())
+        } else {
+            let (bytes, modified) =
+                match filter_maven_metadata_xml(&state, &raw_xml, fallback_gav.as_deref(), caller)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => return error_response(e),
+                };
+            let computed_etag = if !modified {
+                meta.etag.clone().unwrap_or_else(|| compute_etag(&bytes))
+            } else {
+                compute_etag(&bytes)
+            };
+            state.cache_rewritten_meta(
+                rewrite_key,
+                CachedRewrittenMeta {
+                    payload: bytes.clone(),
+                    content_type: "application/xml; charset=utf-8".to_string(),
+                    etag: computed_etag.clone(),
+                },
+            );
+            (bytes, computed_etag)
+        };
 
     if let Some(if_none_match) = headers
         .get(header::IF_NONE_MATCH)
@@ -409,6 +484,7 @@ async fn serve_metadata(
 #[allow(clippy::too_many_arguments)]
 async fn serve_artifact(
     state: ProtocolState,
+    caller: Option<&RequestContext>,
     method: Method,
     headers: &HeaderMap,
     clean_path: &str,
@@ -428,7 +504,8 @@ async fn serve_artifact(
     };
 
     let gav = format!("{group_id}:{artifact_id}");
-    let eval_input = PackageEvaluationInput::new(Ecosystem::Maven, &gav, &version);
+    let mut eval_input = PackageEvaluationInput::new(Ecosystem::Maven, &gav, &version);
+    apply_caller_context(&mut eval_input, caller);
 
     let decision = match state.firewall.evaluate(&eval_input).await {
         Ok(d) => d,
@@ -552,6 +629,7 @@ async fn filter_maven_metadata_xml(
     state: &ProtocolState,
     raw_xml: &[u8],
     fallback_gav: Option<&str>,
+    caller: Option<&RequestContext>,
 ) -> Result<(Bytes, bool), PkgwallError> {
     let parsed = parse_maven_metadata(raw_xml)?;
 
@@ -565,7 +643,8 @@ async fn filter_maven_metadata_xml(
 
     if parsed.versions.is_empty() {
         if let Some(ref snap_ver) = parsed.top_version {
-            let input = PackageEvaluationInput::new(Ecosystem::Maven, &gav, snap_ver);
+            let mut input = PackageEvaluationInput::new(Ecosystem::Maven, &gav, snap_ver);
+            apply_caller_context(&mut input, caller);
             let decision = state.firewall.evaluate(&input).await?;
             if decision.outcome.is_blocked() {
                 return Err(PkgwallError::FirewallBlocked {
@@ -576,12 +655,18 @@ async fn filter_maven_metadata_xml(
         return Ok((Bytes::copy_from_slice(raw_xml), false));
     }
 
+    let mut inputs = Vec::with_capacity(parsed.versions.len());
+    for ver in &parsed.versions {
+        let mut input = PackageEvaluationInput::new(Ecosystem::Maven, &gav, ver);
+        apply_caller_context(&mut input, caller);
+        inputs.push(input);
+    }
+
+    let decisions = state.firewall.evaluate_batch(&inputs).await?;
     let mut blocked_versions = HashSet::new();
     let mut allowed_versions = Vec::with_capacity(parsed.versions.len());
 
-    for ver in &parsed.versions {
-        let input = PackageEvaluationInput::new(Ecosystem::Maven, &gav, ver);
-        let decision = state.firewall.evaluate(&input).await?;
+    for (ver, decision) in parsed.versions.iter().zip(decisions) {
         if decision.outcome.is_blocked() {
             blocked_versions.insert(ver.clone());
         } else {
@@ -804,27 +889,6 @@ pub fn maven_content_type(filename: &str) -> &'static str {
     } else {
         "application/octet-stream"
     }
-}
-
-fn compute_etag(bytes: &[u8]) -> String {
-    format!("\"{}\"", BlobDigest::from_bytes(bytes).hex())
-}
-
-fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
-    let norm_current = normalize_weak_etag(current_etag);
-    if_none_match.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
-        trimmed == "*" || normalize_weak_etag(trimmed) == norm_current
-    })
-}
-
-fn normalize_weak_etag(tag: &str) -> &str {
-    let trimmed = tag.trim();
-    trimmed
-        .strip_prefix("W/")
-        .or_else(|| trimmed.strip_prefix("w/"))
-        .unwrap_or(trimmed)
-        .trim()
 }
 
 fn head_response_from_meta(meta: FetchResponseMeta) -> Response {
@@ -1369,8 +1433,8 @@ mod tests {
             })
         }
 
-        fn policy(&self) -> &PolicyConfig {
-            &self.policy
+        fn policy(&self) -> std::sync::Arc<PolicyConfig> {
+            std::sync::Arc::new(self.policy.clone())
         }
     }
 

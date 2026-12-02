@@ -12,6 +12,7 @@ use pkgwall_core::{
     BlobStore, FirewallEvaluator, MetadataStore, PkgwallConfig, ProxyEngine, Telemetry,
 };
 use pkgwall_protocols::{build_protocols_router, ProtocolState};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 
@@ -19,7 +20,7 @@ pub use admin::{
     audit_events_to_csv, audit_events_to_ndjson, AuditChainVerification, ServerStatsResponse,
 };
 pub use auth::{hash_token_hex, AuthIdentity, AuthMethod, AuthVerifier};
-pub use metrics::current_rss_bytes;
+pub use metrics::{cached_rss_bytes, current_rss_bytes};
 pub use tls::{build_tls_server_config, serve, serve_on_listener};
 
 /// Shared server state injecting core trait abstractions and auth verification.
@@ -32,6 +33,7 @@ pub struct ServerState {
     pub firewall: Arc<dyn FirewallEvaluator>,
     pub telemetry: Arc<Telemetry>,
     pub auth: Arc<AuthVerifier>,
+    pub config_path: Option<PathBuf>,
 }
 
 impl ServerState {
@@ -43,6 +45,18 @@ impl ServerState {
         firewall: Arc<dyn FirewallEvaluator>,
         telemetry: Arc<Telemetry>,
     ) -> Self {
+        Self::with_config_path(config, storage, metadata, proxy, firewall, telemetry, None)
+    }
+
+    pub fn with_config_path(
+        config: Arc<PkgwallConfig>,
+        storage: Arc<dyn BlobStore>,
+        metadata: Arc<dyn MetadataStore>,
+        proxy: Arc<dyn ProxyEngine>,
+        firewall: Arc<dyn FirewallEvaluator>,
+        telemetry: Arc<Telemetry>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         let auth = Arc::new(AuthVerifier::new(config.clone()));
         Self {
             config,
@@ -52,11 +66,12 @@ impl ServerState {
             firewall,
             telemetry,
             auth,
+            config_path,
         }
     }
 }
 
-/// Builds the complete `pkgwall` Axum router mounting all 5 package protocols,
+/// Builds the complete `pkgwall` Axum router mounting all 7 package protocols,
 /// operational endpoints (`/healthz`, `/readyz`, `/metrics`), and `/api/v1/...` admin APIs.
 pub fn build_router(state: ServerState) -> Router {
     let protocol_state = ProtocolState::new(
@@ -80,7 +95,12 @@ pub fn build_router(state: ServerState) -> Router {
             "/api/v1/waivers/{id}",
             delete(admin::waivers_delete_handler),
         )
-        .route("/api/v1/policy/check", post(admin::policy_check_handler));
+        .route("/api/v1/policy/check", post(admin::policy_check_handler))
+        .route(
+            "/api/v1/policy/check-batch",
+            post(admin::policy_check_batch_handler),
+        )
+        .route("/api/v1/policy/reload", post(admin::policy_reload_handler));
 
     let operational_router = Router::new()
         .route("/healthz", get(admin::healthz_handler))

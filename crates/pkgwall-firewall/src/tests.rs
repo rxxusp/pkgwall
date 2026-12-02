@@ -244,6 +244,7 @@ fn permissive_policy() -> PolicyConfig {
         },
         provenance: ProvenancePolicy::default(),
         license: LicensePolicy::default(),
+        ..Default::default()
     }
 }
 
@@ -737,6 +738,7 @@ async fn provenance_ecdsa_p256_ed25519_sigstore_dsse_and_pep740() {
         ],
         require_ecosystems: vec![Ecosystem::Npm, Ecosystem::Pypi],
         allow_unsigned: vec!["npm:legacy-*".to_string()],
+        ..Default::default()
     };
     let fw = SupplyChainFirewall::new(policy.clone(), store.clone(), telemetry.clone());
 
@@ -900,6 +902,7 @@ async fn provenance_cosign_simple_and_key_scopes() {
         }],
         require_ecosystems: vec![Ecosystem::Oci],
         allow_unsigned: Vec::new(),
+        ..Default::default()
     };
     let fw = SupplyChainFirewall::new(policy, store, telemetry);
 
@@ -1097,4 +1100,289 @@ async fn audit_hash_chain_tamper_detection_and_sarif_export() {
         .as_deref()
         .unwrap()
         .contains("prev_hash mismatch"));
+}
+
+#[tokio::test]
+async fn evaluate_batch_reload_policy_and_hmac_webhook() {
+    let store = Arc::new(MockMetadataStore::new());
+    let telemetry = Arc::new(Telemetry::new());
+    let mut policy = permissive_policy();
+    policy.license.enabled = true;
+    policy.license.deny = vec!["GPL-3.0-only".to_string()];
+    policy.license.action = PolicyAction::Block;
+
+    // Spin up local TCP listener capturing a single webhook HTTP request
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_req = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let cap_clone = Arc::clone(&captured_req);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 16 * 1024];
+            if let Ok(n) = sock.read(&mut buf).await {
+                buf.truncate(n);
+                *cap_clone.lock().await = buf;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        }
+    });
+
+    policy.webhooks = pkgwall_core::WebhookConfig {
+        enabled: true,
+        urls: vec![format!("http://{addr}/hook")],
+        secret: Some("super-secret-hmac-key".to_string()),
+        outcomes: vec![DecisionOutcome::Block],
+    };
+
+    let fw = SupplyChainFirewall::new(policy, store, telemetry);
+    assert_eq!(fw.policy_generation(), 1);
+
+    let mut blocked_in = PackageEvaluationInput::new(Ecosystem::Npm, "gpl-pkg", "1.0.0");
+    blocked_in.license = Some("GPL-3.0-only".to_string());
+    let mut allow_in = PackageEvaluationInput::new(Ecosystem::Npm, "mit-pkg", "1.0.0");
+    allow_in.license = Some("MIT".to_string());
+
+    let batch = fw
+        .evaluate_batch(&[blocked_in.clone(), allow_in])
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].outcome, DecisionOutcome::Block);
+    assert_eq!(batch[1].outcome, DecisionOutcome::Allow);
+
+    // Record blocked decision -> delivers webhook signed with X-Pkgwall-Signature: sha256=<hmac>
+    let _ = fw.record_decision(&blocked_in, &batch[0]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let raw_http = String::from_utf8_lossy(&captured_req.lock().await).to_string();
+    assert!(
+        raw_http
+            .to_ascii_lowercase()
+            .contains("x-pkgwall-signature-256: sha256="),
+        "expected HMAC signature header in webhook HTTP request, got: {raw_http}"
+    );
+    let body_pos = raw_http.find("\r\n\r\n").expect("HTTP body separator");
+    let body_str = &raw_http[body_pos + 4..];
+    assert!(body_str.contains("gpl-pkg"));
+
+    // Reload policy dynamically without restart
+    let mut relaxed = permissive_policy();
+    relaxed.mode = EnforcementMode::Disabled;
+    fw.reload_policy(relaxed).unwrap();
+    assert_eq!(fw.policy_generation(), 2);
+    let after = fw.evaluate(&blocked_in).await.unwrap();
+    assert_eq!(after.outcome, DecisionOutcome::Allow);
+}
+
+#[tokio::test]
+async fn keyless_sigstore_fulcio_oidc_and_rekor_verification() {
+    let dir = TempDir::new().unwrap();
+    let ca_key = dir.path().join("fulcio-ca.key");
+    let ca_csr = dir.path().join("fulcio-ca.csr");
+    let ca_ext = dir.path().join("fulcio-ca.ext");
+    let ca_cert = dir.path().join("fulcio-ca.pem");
+    let leaf_key = dir.path().join("leaf.key");
+    let leaf_csr = dir.path().join("leaf.csr");
+    let leaf_ext = dir.path().join("leaf.ext");
+    let leaf_cert_pem = dir.path().join("leaf.pem");
+    let pae_file = dir.path().join("pae.bin");
+    let sig_file = dir.path().join("pae.sig");
+
+    let run_openssl = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("openssl command");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        ca_key.to_str().unwrap(),
+    ]);
+    run_openssl(&[
+        "req",
+        "-new",
+        "-key",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=Test-Fulcio-Root",
+    ]);
+    std::fs::write(
+        &ca_ext,
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .unwrap();
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-sha256",
+        "-in",
+        ca_csr.to_str().unwrap(),
+        "-signkey",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+        "-days",
+        "7",
+        "-extfile",
+        ca_ext.to_str().unwrap(),
+    ]);
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        leaf_key.to_str().unwrap(),
+    ]);
+    run_openssl(&[
+        "req",
+        "-new",
+        "-key",
+        leaf_key.to_str().unwrap(),
+        "-out",
+        leaf_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=sigstore-leaf",
+    ]);
+    std::fs::write(
+        &leaf_ext,
+        "subjectAltName=URI:https://github.com/org/repo/.github/workflows/ci.yml@refs/tags/v1.0.0\n\
+         1.3.6.1.4.1.57264.1.8=ASN1:UTF8String:https://token.actions.githubusercontent.com\n",
+    )
+    .unwrap();
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-sha256",
+        "-in",
+        leaf_csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        leaf_cert_pem.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        leaf_ext.to_str().unwrap(),
+    ]);
+
+    let digest_hex = "c".repeat(64);
+    let statement = serde_json::to_vec(&json!({
+        "_type": "https://in-toto.io/Statement/v0.1",
+        "subject": [{ "name": "pkg", "digest": { "sha256": digest_hex } }],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {}
+    }))
+    .unwrap();
+    let pae = dsse_pae("application/vnd.in-toto+json", &statement);
+    std::fs::write(&pae_file, &pae).unwrap();
+    run_openssl(&[
+        "dgst",
+        "-sha256",
+        "-sign",
+        leaf_key.to_str().unwrap(),
+        "-out",
+        sig_file.to_str().unwrap(),
+        pae_file.to_str().unwrap(),
+    ]);
+
+    let ca_pem_str = std::fs::read_to_string(&ca_cert).unwrap();
+    let leaf_pem_str = std::fs::read_to_string(&leaf_cert_pem).unwrap();
+    let (_, parsed_leaf) = x509_parser::pem::parse_x509_pem(leaf_pem_str.as_bytes()).unwrap();
+    let sig_bytes = std::fs::read(&sig_file).unwrap();
+
+    let bundle_json = json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.2",
+        "verificationMaterial": {
+            "x509CertificateChain": {
+                "certificates": [{ "rawBytes": B64.encode(&parsed_leaf.contents) }]
+            },
+            "tlogEntries": [{ "logIndex": "42" }]
+        },
+        "dsseEnvelope": {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": B64.encode(&statement),
+            "signatures": [{ "sig": B64.encode(&sig_bytes) }]
+        }
+    });
+
+    let mut policy = permissive_policy();
+    policy.provenance = ProvenancePolicy {
+        enabled: true,
+        mode: ProvenanceMode::Block,
+        trusted_public_keys: Vec::new(),
+        trusted_root_certs_pem: vec![ca_pem_str],
+        allowed_oidc_issuers: vec!["https://token.actions.githubusercontent.com".to_string()],
+        allowed_identities: vec!["https://github.com/org/repo/*".to_string()],
+        require_rekor_entry: true,
+        require_ecosystems: vec![Ecosystem::Npm],
+        allow_unsigned: Vec::new(),
+    };
+
+    let fw = SupplyChainFirewall::new(
+        policy.clone(),
+        Arc::new(MockMetadataStore::new()),
+        Arc::new(Telemetry::new()),
+    );
+
+    let mut input = PackageEvaluationInput::new(Ecosystem::Npm, "sig-pkg", "1.0.0");
+    input.digest = Some(digest_hex);
+    input.provenance_bundle = Some(ProvenanceBundle {
+        format: ProvenanceFormat::SigstoreBundle,
+        payload: Vec::new(),
+        signature: Vec::new(),
+        public_key_pem: None,
+        cert_pem: None,
+        rekor_log_id: None,
+        raw_json: Some(bundle_json.to_string()),
+    });
+    let dec = fw.evaluate(&input).await.unwrap();
+    assert_eq!(
+        dec.outcome,
+        DecisionOutcome::Allow,
+        "summary: {}",
+        dec.summary()
+    );
+
+    // Mismatched identity SAN pattern -> Block
+    let mut strict_policy = policy.clone();
+    strict_policy.provenance.allowed_identities = vec!["https://github.com/other/*".to_string()];
+    let fw_strict = SupplyChainFirewall::new(
+        strict_policy,
+        Arc::new(MockMetadataStore::new()),
+        Arc::new(Telemetry::new()),
+    );
+    assert_eq!(
+        fw_strict.evaluate(&input).await.unwrap().outcome,
+        DecisionOutcome::Block
+    );
+
+    // Missing Rekor entry when require_rekor_entry = true -> Block
+    let mut no_rekor = bundle_json.clone();
+    no_rekor["verificationMaterial"]["tlogEntries"] = json!([]);
+    let mut input_no_rekor = input;
+    input_no_rekor.provenance_bundle.as_mut().unwrap().raw_json = Some(no_rekor.to_string());
+    assert_eq!(
+        fw.evaluate(&input_no_rekor).await.unwrap().outcome,
+        DecisionOutcome::Block
+    );
 }

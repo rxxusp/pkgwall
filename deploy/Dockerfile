@@ -22,7 +22,7 @@ LABEL org.opencontainers.image.title="pkgwall" \
       org.opencontainers.image.description="Unified enterprise package proxy, cache, and supply-chain firewall for OCI, npm, PyPI, Cargo, and Maven" \
       org.opencontainers.image.source="https://github.com/rxxusp/pkgwall" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.version="1.0.1"
+      org.opencontainers.image.version="1.1.0"
 
 COPY --from=builder /tmp/pkgwall /usr/local/bin/pkgwall
 

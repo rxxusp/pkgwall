@@ -6,10 +6,10 @@ use std::time::Instant;
 /// Lock-free atomic metrics registry shared across all `pkgwall` components.
 pub struct Telemetry {
     started_at: Instant,
-    pub requests_total: [AtomicU64; 5],
-    pub cache_hits: [AtomicU64; 5],
-    pub cache_misses: [AtomicU64; 5],
-    pub cache_stale: [AtomicU64; 5],
+    pub requests_total: [AtomicU64; 7],
+    pub cache_hits: [AtomicU64; 7],
+    pub cache_misses: [AtomicU64; 7],
+    pub cache_stale: [AtomicU64; 7],
     pub bytes_served: AtomicU64,
     pub bytes_fetched_upstream: AtomicU64,
     pub active_streams: AtomicU64,
@@ -56,6 +56,8 @@ impl Telemetry {
             Ecosystem::Pypi => 2,
             Ecosystem::Cargo => 3,
             Ecosystem::Maven => 4,
+            Ecosystem::Go => 5,
+            Ecosystem::Nuget => 6,
         }
     }
 

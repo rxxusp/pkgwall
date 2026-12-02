@@ -5,13 +5,19 @@ use futures_util::{StreamExt, TryStreamExt};
 use hmac::{Hmac, Mac};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use md5::Md5;
-use pkgwall_core::{BlobDigest, BlobMeta, BlobStore, ByteRange, ByteStream, PkgwallError, Result};
+use pkgwall_core::{
+    BlobDigest, BlobMeta, BlobStore, ByteRange, ByteStream, PkgwallError, Result, StagedHashes,
+};
 use reqwest::Client;
+use serde::Deserialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
@@ -27,11 +33,19 @@ enum ObjectBackend {
         region: String,
         access_key_id: Option<String>,
         secret_access_key: Option<String>,
+        session_token: Option<String>,
         path_style: bool,
     },
     Gcs {
         bearer_token: Option<String>,
+        cached_token: Arc<RwLock<Option<(String, Instant)>>>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+struct GceMetadataToken {
+    access_token: String,
+    expires_in: Option<u64>,
 }
 
 /// Streaming S3-compatible (AWS SigV4) and GCS-compatible object storage backend.
@@ -58,6 +72,32 @@ impl ObjectBlobStore {
         path_style: bool,
         temp_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::new_s3_with_session_token(
+            bucket,
+            endpoint,
+            region,
+            prefix,
+            access_key_id,
+            secret_access_key,
+            None,
+            path_style,
+            temp_dir,
+        )
+    }
+
+    /// Creates an S3-compatible `ObjectBlobStore` with optional STS `session_token` (`x-amz-security-token`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_s3_with_session_token(
+        bucket: impl Into<String>,
+        endpoint: Option<String>,
+        region: impl Into<String>,
+        prefix: Option<String>,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+        session_token: Option<String>,
+        path_style: bool,
+        temp_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let bucket = bucket.into();
         let region = region.into();
         let endpoint_str = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
@@ -67,6 +107,7 @@ impl ObjectBlobStore {
         let access_key_id = access_key_id.or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok());
         let secret_access_key =
             secret_access_key.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok());
+        let session_token = session_token.or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
 
         let temp_dir = resolve_temp_dir(temp_dir, "s3")?;
         let client = Client::builder()
@@ -83,6 +124,7 @@ impl ObjectBlobStore {
                 region,
                 access_key_id,
                 secret_access_key,
+                session_token,
                 path_style,
             },
         })
@@ -116,7 +158,10 @@ impl ObjectBlobStore {
             endpoint,
             prefix: normalize_prefix(prefix),
             temp_dir,
-            backend: ObjectBackend::Gcs { bearer_token },
+            backend: ObjectBackend::Gcs {
+                bearer_token,
+                cached_token: Arc::new(RwLock::new(None)),
+            },
         })
     }
 
@@ -201,7 +246,7 @@ impl ObjectBlobStore {
         Ok(url)
     }
 
-    fn sign_request(
+    async fn sign_request(
         &self,
         method: &Method,
         url: &Url,
@@ -213,14 +258,31 @@ impl ObjectBlobStore {
                 region,
                 access_key_id,
                 secret_access_key,
+                session_token,
                 ..
             } => {
                 if let (Some(ak), Some(sk)) = (access_key_id, secret_access_key) {
-                    sign_sigv4(method, url, region, ak, sk, &mut headers)?;
+                    sign_sigv4_with_session_token(
+                        method,
+                        url,
+                        region,
+                        ak,
+                        sk,
+                        session_token.as_deref(),
+                        &mut headers,
+                    )?;
                 }
             }
-            ObjectBackend::Gcs { bearer_token } => {
-                if let Some(token) = bearer_token {
+            ObjectBackend::Gcs {
+                bearer_token,
+                cached_token,
+            } => {
+                let resolved = if let Some(token) = bearer_token {
+                    Some(token.clone())
+                } else {
+                    self.resolve_gcs_metadata_token(cached_token).await
+                };
+                if let Some(token) = resolved {
                     let val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
                         PkgwallError::Config(format!("invalid GCS bearer token header: {e}"))
                     })?;
@@ -231,6 +293,39 @@ impl ObjectBlobStore {
         Ok(headers)
     }
 
+    async fn resolve_gcs_metadata_token(
+        &self,
+        cached_token: &Arc<RwLock<Option<(String, Instant)>>>,
+    ) -> Option<String> {
+        {
+            let guard = cached_token.read().await;
+            if let Some((ref tok, exp)) = *guard {
+                if exp > Instant::now() {
+                    return Some(tok.clone());
+                }
+            }
+        }
+        let resp = self
+            .client
+            .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+            .header("Metadata-Flavor", "Google")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: GceMetadataToken = resp.json().await.ok()?;
+        if parsed.access_token.is_empty() {
+            return None;
+        }
+        let ttl = parsed.expires_in.unwrap_or(300).saturating_sub(30).max(5);
+        let exp = Instant::now() + Duration::from_secs(ttl);
+        *cached_token.write().await = Some((parsed.access_token.clone(), exp));
+        Some(parsed.access_token)
+    }
+
     async fn send_empty(
         &self,
         method: Method,
@@ -239,7 +334,7 @@ impl ObjectBlobStore {
         extra_headers: HeaderMap,
     ) -> Result<reqwest::Response> {
         let url = self.build_url(object_key, query)?;
-        let headers = self.sign_request(&method, &url, &extra_headers)?;
+        let headers = self.sign_request(&method, &url, &extra_headers).await?;
         let req = self
             .client
             .request(method, url)
@@ -267,7 +362,7 @@ impl ObjectBlobStore {
             HeaderValue::from_str(&json.len().to_string())
                 .map_err(|e| PkgwallError::Storage(format!("invalid content-length: {e}")))?,
         );
-        let headers = self.sign_request(&Method::PUT, &url, &extra)?;
+        let headers = self.sign_request(&Method::PUT, &url, &extra).await?;
         let resp = self
             .client
             .put(url)
@@ -353,6 +448,27 @@ pub fn sign_sigv4(
     secret_access_key: &str,
     headers: &mut HeaderMap,
 ) -> Result<()> {
+    sign_sigv4_with_session_token(
+        method,
+        url,
+        region,
+        access_key_id,
+        secret_access_key,
+        None,
+        headers,
+    )
+}
+
+/// Signs an HTTP request using AWS Signature Version 4 with optional STS session token.
+pub fn sign_sigv4_with_session_token(
+    method: &Method,
+    url: &Url,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    headers: &mut HeaderMap,
+) -> Result<()> {
     let now = Utc::now();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
@@ -381,6 +497,13 @@ pub fn sign_sigv4(
         "x-amz-content-sha256",
         HeaderValue::from_static(UNSIGNED_PAYLOAD),
     );
+    if let Some(tok) = session_token.filter(|s| !s.is_empty()) {
+        headers.insert(
+            "x-amz-security-token",
+            HeaderValue::from_str(tok)
+                .map_err(|e| PkgwallError::Config(format!("invalid x-amz-security-token: {e}")))?,
+        );
+    }
 
     // Collect canonical headers (sorted lowercase name -> trimmed value).
     let mut canon_map: BTreeMap<String, String> = BTreeMap::new();
@@ -640,6 +763,12 @@ impl BlobStore for ObjectBlobStore {
             ))
         })?;
 
+        let mut h_sha256 = Sha256::new();
+        let mut h_sha1 = Sha1::new();
+        let mut h_md5 = Md5::new();
+        let mut h_sha512 = Sha512::new();
+        let mut size: u64 = 0;
+
         while let Some(item) = stream.next().await {
             let chunk: Bytes = match item {
                 Ok(c) => c,
@@ -650,6 +779,11 @@ impl BlobStore for ObjectBlobStore {
                 }
             };
             if !chunk.is_empty() {
+                h_sha256.update(&chunk);
+                h_sha1.update(&chunk);
+                h_md5.update(&chunk);
+                h_sha512.update(&chunk);
+                size += chunk.len() as u64;
                 if let Err(e) = file.write_all(&chunk).await {
                     drop(file);
                     let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -668,7 +802,18 @@ impl BlobStore for ObjectBlobStore {
         })?;
         drop(file);
 
-        let res = self.commit_temp_file(&tmp_path, expected_digest).await;
+        let actual_digest = BlobDigest::from_hex(&hex::encode(h_sha256.finalize()))?;
+        let hashes = StagedHashes {
+            digest: actual_digest,
+            size,
+            sha1: hex::encode(h_sha1.finalize()),
+            md5: hex::encode(h_md5.finalize()),
+            sha512: hex::encode(h_sha512.finalize()),
+        };
+
+        let res = self
+            .commit_staged_file(&tmp_path, hashes, expected_digest)
+            .await;
         let _ = tokio::fs::remove_file(&tmp_path).await;
         res
     }
@@ -712,12 +857,29 @@ impl BlobStore for ObjectBlobStore {
         drop(file);
 
         let actual_digest = BlobDigest::from_hex(&hex::encode(h_sha256.finalize()))?;
+        let hashes = StagedHashes {
+            digest: actual_digest,
+            size,
+            sha1: hex::encode(h_sha1.finalize()),
+            md5: hex::encode(h_md5.finalize()),
+            sha512: hex::encode(h_sha512.finalize()),
+        };
+        self.commit_staged_file(temp_path, hashes, expected_digest)
+            .await
+    }
+
+    async fn commit_staged_file(
+        &self,
+        temp_path: &Path,
+        hashes: StagedHashes,
+        expected_digest: Option<&BlobDigest>,
+    ) -> Result<BlobMeta> {
         if let Some(expected) = expected_digest {
-            if &actual_digest != expected {
+            if &hashes.digest != expected {
                 let _ = tokio::fs::remove_file(temp_path).await;
                 return Err(PkgwallError::DigestMismatch {
                     expected: expected.prefixed(),
-                    actual: actual_digest.prefixed(),
+                    actual: hashes.digest.prefixed(),
                 });
             }
         }
@@ -732,7 +894,7 @@ impl BlobStore for ObjectBlobStore {
         let reader_stream = ReaderStream::with_capacity(upload_file, CHUNK_SIZE);
         let body = reqwest::Body::wrap_stream(reader_stream);
 
-        let key = self.blob_key(&actual_digest);
+        let key = self.blob_key(&hashes.digest);
         let url = self.build_url(Some(&key), &[])?;
         let mut extra = HeaderMap::new();
         extra.insert(
@@ -741,10 +903,10 @@ impl BlobStore for ObjectBlobStore {
         );
         extra.insert(
             http::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&size.to_string())
+            HeaderValue::from_str(&hashes.size.to_string())
                 .map_err(|e| PkgwallError::Storage(format!("invalid content-length: {e}")))?,
         );
-        let headers = self.sign_request(&Method::PUT, &url, &extra)?;
+        let headers = self.sign_request(&Method::PUT, &url, &extra).await?;
 
         let resp = self
             .client
@@ -763,11 +925,11 @@ impl BlobStore for ObjectBlobStore {
         }
 
         let meta = BlobMeta {
-            digest: actual_digest,
-            size,
-            sha1: Some(hex::encode(h_sha1.finalize())),
-            md5: Some(hex::encode(h_md5.finalize())),
-            sha512: Some(hex::encode(h_sha512.finalize())),
+            digest: hashes.digest,
+            size: hashes.size,
+            sha1: Some(hashes.sha1),
+            md5: Some(hashes.md5),
+            sha512: Some(hashes.sha512),
             created_at: Utc::now(),
         };
         self.put_meta(&meta).await?;

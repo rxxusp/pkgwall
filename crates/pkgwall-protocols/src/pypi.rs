@@ -1,20 +1,24 @@
-use crate::{error_response, stream_fetch_response, ProtocolState};
+use crate::{
+    apply_caller_context, bounded_insert, compute_etag, error_response, etag_matches,
+    hosted::{handle_pypi_direct_upload, handle_pypi_multipart_upload, HostedPypiEntry},
+    load_cached_artifact_bytes, stream_fetch_response, CachedRewrittenMeta, ProtocolState,
+};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::Router;
 use base64::Engine as _;
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
 use pkgwall_core::{
-    BlobDigest, ByteRange, Ecosystem, FetchRequest, PackageEvaluationInput, PkgwallError,
+    BlobDigest, ByteRange, CacheStatus, Ecosystem, FetchRequest, PackageEvaluationInput,
+    PkgwallError, RequestContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 use url::Url;
 
 const MAX_SIMPLE_BYTES: usize = 64 * 1024 * 1024;
@@ -22,24 +26,22 @@ const MIME_SIMPLE_JSON: &str = "application/vnd.pypi.simple.v1+json";
 const MIME_SIMPLE_HTML: &str = "application/vnd.pypi.simple.v1+html; charset=utf-8";
 const MAX_DIGEST_CACHE_ENTRIES: usize = 10_000;
 
-static PACKAGE_SHA256_CACHE: OnceLock<DashMap<String, BlobDigest>> = OnceLock::new();
-
-fn digest_cache() -> &'static DashMap<String, BlobDigest> {
-    PACKAGE_SHA256_CACHE.get_or_init(DashMap::new)
-}
-
-fn cache_package_digest(encoded_url: &str, hex: &str) {
+fn cache_package_digest(state: &ProtocolState, encoded_url: &str, hex: &str) {
     if let Ok(digest) = BlobDigest::from_hex(hex) {
-        let cache = digest_cache();
-        if cache.len() >= MAX_DIGEST_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(encoded_url.to_string(), digest);
+        bounded_insert(
+            &state.pypi_digest_cache,
+            MAX_DIGEST_CACHE_ENTRIES,
+            encoded_url.to_string(),
+            digest,
+        );
     }
 }
 
 pub fn router() -> Router<ProtocolState> {
     Router::new()
+        .route("/", post(handle_pypi_upload_post))
+        .route("/legacy/", post(handle_pypi_upload_post))
+        .route("/upload/{package}/{filename}", put(handle_pypi_upload_put))
         .route("/simple", get(handle_simple_root).head(handle_simple_root))
         .route("/simple/", get(handle_simple_root).head(handle_simple_root))
         .route(
@@ -54,6 +56,26 @@ pub fn router() -> Router<ProtocolState> {
             "/packages/{encoded_upstream}/{filename}",
             get(handle_package_download).head(handle_package_download),
         )
+}
+
+async fn handle_pypi_upload_post(
+    State(state): State<ProtocolState>,
+    headers: HeaderMap,
+    ctx: Option<axum::Extension<RequestContext>>,
+    body: Body,
+) -> Response {
+    let caller = ctx.as_ref().map(|axum::Extension(c)| c);
+    handle_pypi_multipart_upload(&state, &headers, body, caller).await
+}
+
+async fn handle_pypi_upload_put(
+    State(state): State<ProtocolState>,
+    ctx: Option<axum::Extension<RequestContext>>,
+    Path((package, filename)): Path<(String, String)>,
+    body: Body,
+) -> Response {
+    let caller = ctx.as_ref().map(|axum::Extension(c)| c);
+    handle_pypi_direct_upload(&state, &package, &filename, body, caller).await
 }
 
 /// Normalizes a PyPI package name per PEP 503 (`[-_.]+` -> `-`, ASCII lowercase).
@@ -611,6 +633,7 @@ fn parse_pep503_html(html: &str, base_page_url: &str) -> Vec<PypiFileEntry> {
 }
 
 fn render_pep691_json(
+    state: &ProtocolState,
     normalized_pkg: &str,
     files: &[PypiFileEntry],
     versions: &[String],
@@ -620,8 +643,14 @@ fn render_pep691_json(
     for f in files {
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(f.upstream_url.as_bytes());
+        bounded_insert(
+            &state.pypi_allowed_urls,
+            MAX_DIGEST_CACHE_ENTRIES,
+            f.upstream_url.clone(),
+            (),
+        );
         if let Some(sha256) = f.hashes.get("sha256") {
-            cache_package_digest(&encoded, sha256);
+            cache_package_digest(state, &encoded, sha256);
         }
         let rewritten_url = format!("{base_url}/pypi/packages/{encoded}/{}", f.filename);
 
@@ -670,7 +699,12 @@ fn render_pep691_json(
     serde_json::to_vec(&doc).map_err(|e| PkgwallError::Internal(e.to_string()))
 }
 
-fn render_pep503_html(normalized_pkg: &str, files: &[PypiFileEntry], base_url: &str) -> String {
+fn render_pep503_html(
+    state: &ProtocolState,
+    normalized_pkg: &str,
+    files: &[PypiFileEntry],
+    base_url: &str,
+) -> String {
     let escaped_name = escape_html(normalized_pkg);
     let mut html = format!(
         "<!DOCTYPE html>\n<html>\n<head>\n<meta name=\"pypi:repository-version\" content=\"1.1\">\n<title>Links for {escaped_name}</title>\n</head>\n<body>\n<h1>Links for {escaped_name}</h1>\n"
@@ -679,8 +713,14 @@ fn render_pep503_html(normalized_pkg: &str, files: &[PypiFileEntry], base_url: &
     for f in files {
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(f.upstream_url.as_bytes());
+        bounded_insert(
+            &state.pypi_allowed_urls,
+            MAX_DIGEST_CACHE_ENTRIES,
+            f.upstream_url.clone(),
+            (),
+        );
         if let Some(sha256) = f.hashes.get("sha256") {
-            cache_package_digest(&encoded, sha256);
+            cache_package_digest(state, &encoded, sha256);
         }
 
         let fragment = if let Some(sha256) = f.hashes.get("sha256") {
@@ -754,14 +794,29 @@ async fn handle_simple_package(
     method: Method,
     Path(package): Path<String>,
     headers: HeaderMap,
+    ctx: Option<axum::Extension<RequestContext>>,
 ) -> Response {
     let normalized = match normalize_pep503(&package) {
         Ok(n) => n,
         Err(msg) => return error_response(PkgwallError::BadRequest(msg)),
     };
+    let caller = ctx.as_ref().map(|axum::Extension(c)| c);
 
     let upstream_base = state.config.upstreams.pypi.url.trim_end_matches('/');
     let upstream_url = format!("{upstream_base}/simple/{normalized}/");
+
+    let hosted_index_path = format!("pypi/hosted/{normalized}.json");
+    let hosted_entries: Vec<HostedPypiEntry> = match load_cached_artifact_bytes(
+        &state,
+        Ecosystem::Pypi,
+        &hosted_index_path,
+        MAX_SIMPLE_BYTES,
+    )
+    .await
+    {
+        Some((_, b)) => serde_json::from_slice(&b).unwrap_or_default(),
+        None => Vec::new(),
+    };
 
     let mut req = FetchRequest::new(
         Ecosystem::Pypi,
@@ -781,8 +836,8 @@ async fn handle_simple_package(
     );
     apply_pypi_auth(&mut req.headers, &headers, &upstream_url, &state);
 
-    let (meta, body_bytes) = match state.proxy.fetch_bytes(req.clone(), MAX_SIMPLE_BYTES).await {
-        Ok(res) => res,
+    let upstream_res = match state.proxy.fetch_bytes(req.clone(), MAX_SIMPLE_BYTES).await {
+        Ok(res) => Ok(res),
         Err(PkgwallError::Upstream {
             status: 406 | 415, ..
         }) => {
@@ -792,41 +847,127 @@ async fn handle_simple_package(
                 header::ACCEPT,
                 HeaderValue::from_static("application/vnd.pypi.simple.v1+html, text/html"),
             );
-            match state.proxy.fetch_bytes(req, MAX_SIMPLE_BYTES).await {
-                Ok(res) => res,
-                Err(e) => return error_response(e),
-            }
+            state.proxy.fetch_bytes(req, MAX_SIMPLE_BYTES).await
         }
+        Err(e) => Err(e),
+    };
+
+    let (cache_status, mut files, raw_hash) = match upstream_res {
+        Ok((meta, body_bytes)) => {
+            let is_json = meta.content_type.to_ascii_lowercase().contains("json")
+                || body_bytes
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|b| *b == b'{');
+
+            let parsed_files = if is_json {
+                match parse_pep691_json(&body_bytes, &upstream_url) {
+                    Some((_, f)) => f,
+                    None => {
+                        return error_response(PkgwallError::Upstream {
+                            status: 502,
+                            message: "invalid PEP 691 JSON from upstream".to_string(),
+                        });
+                    }
+                }
+            } else {
+                let html_str = String::from_utf8_lossy(&body_bytes);
+                parse_pep503_html(&html_str, &upstream_url)
+            };
+            let raw_h = meta
+                .digest
+                .map(|d| d.hex().to_string())
+                .unwrap_or_else(|| BlobDigest::from_bytes(&body_bytes).hex().to_string());
+            (meta.cache_status, parsed_files, raw_h)
+        }
+        Err(_err) if !hosted_entries.is_empty() => (
+            CacheStatus::Hit,
+            Vec::new(),
+            format!("hosted-{}", hosted_entries.len()),
+        ),
         Err(e) => return error_response(e),
     };
 
-    let is_json = meta.content_type.to_ascii_lowercase().contains("json")
-        || body_bytes
-            .iter()
-            .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|b| *b == b'{');
-
-    let files = if is_json {
-        match parse_pep691_json(&body_bytes, &upstream_url) {
-            Some((_, f)) => f,
-            None => {
-                return error_response(PkgwallError::Upstream {
-                    status: 502,
-                    message: "invalid PEP 691 JSON from upstream".to_string(),
-                });
-            }
+    for h in hosted_entries {
+        let mut hashes = BTreeMap::new();
+        hashes.insert("sha256".to_string(), h.sha256);
+        let upload_time = DateTime::parse_from_rfc3339(&h.upload_time)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        if !files.iter().any(|f| f.filename == h.filename) {
+            files.push(PypiFileEntry {
+                filename: h.filename.clone(),
+                upstream_url: format!("{upstream_base}/packages/{normalized}/{}", h.filename),
+                hashes,
+                requires_python: h.requires_python,
+                yanked: None,
+                upload_time,
+                upload_time_raw: Some(h.upload_time),
+                core_metadata: None,
+            });
         }
-    } else {
-        let html_str = String::from_utf8_lossy(&body_bytes);
-        parse_pep503_html(&html_str, &upstream_url)
-    };
+    }
 
-    let mut allowed_files = Vec::with_capacity(files.len());
-    let mut allowed_versions = Vec::new();
-    let mut seen_versions = HashSet::new();
-    let mut eval_cache: HashMap<(String, Option<String>, Option<i64>), bool> = HashMap::new();
+    let base_url = state.base_url(&headers);
+    let want_json = wants_pep691_json(&headers);
+    let policy_gen = state.firewall.policy_generation();
+    let policy = state.firewall.policy();
+    let can_use_rewritten_cache = !policy.quarantine.enabled
+        && state.metadata.advisory_count().await.unwrap_or(0) == 0
+        && state
+            .metadata
+            .list_waivers(false)
+            .await
+            .map(|w| w.is_empty())
+            .unwrap_or(false);
+    let rewritten_key =
+        format!("pypi/simple/{normalized}|{raw_hash}|{policy_gen}|{base_url}|{want_json}");
 
-    for f in files {
+    if can_use_rewritten_cache {
+        if let Some(cached) = state.rewritten_meta_cache.get(&rewritten_key) {
+            if let Some(inm) = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+            {
+                if etag_matches(inm, &cached.etag) {
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, &cached.etag)
+                        .header(
+                            HeaderName::from_static("x-pkgwall-cache"),
+                            cache_status.as_str(),
+                        )
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+            }
+            let len = cached.payload.len();
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(cached.payload.clone())
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, &cached.content_type)
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .header(header::ETAG, &cached.etag)
+                .header(
+                    HeaderName::from_static("x-pkgwall-cache"),
+                    cache_status.as_str(),
+                )
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
+    let mut unique_inputs: Vec<PackageEvaluationInput> = Vec::new();
+    let mut file_eval_keys: Vec<(String, Option<String>, Option<i64>)> =
+        Vec::with_capacity(files.len());
+    let mut key_to_idx: HashMap<(String, Option<String>, Option<i64>), usize> = HashMap::new();
+    let mut parsed_versions: Vec<String> = Vec::with_capacity(files.len());
+
+    for f in &files {
         let version = extract_package_and_version_from_filename(&f.filename, Some(&normalized))
             .map(|(_, v)| v)
             .unwrap_or_else(|| "0.0.0".to_string());
@@ -836,24 +977,31 @@ async fn handle_simple_package(
             sha256_hex.clone(),
             f.upload_time.map(|dt| dt.timestamp()),
         );
-
-        let allowed = if let Some(&cached) = eval_cache.get(&cache_key) {
-            cached
-        } else {
+        if !key_to_idx.contains_key(&cache_key) {
+            let idx = unique_inputs.len();
+            key_to_idx.insert(cache_key.clone(), idx);
             let mut input = PackageEvaluationInput::new(Ecosystem::Pypi, &normalized, &version);
             input.digest = sha256_hex.as_ref().map(|h| format!("sha256:{h}"));
             input.published_at = f.upload_time;
+            apply_caller_context(&mut input, caller);
+            unique_inputs.push(input);
+        }
+        parsed_versions.push(version);
+        file_eval_keys.push(cache_key);
+    }
 
-            let decision = match state.firewall.evaluate(&input).await {
-                Ok(d) => d,
-                Err(e) => return error_response(e),
-            };
-            let ok = !decision.outcome.is_blocked();
-            eval_cache.insert(cache_key, ok);
-            ok
-        };
+    let decisions = match state.firewall.evaluate_batch(&unique_inputs).await {
+        Ok(d) => d,
+        Err(e) => return error_response(e),
+    };
 
-        if allowed {
+    let mut allowed_files = Vec::with_capacity(files.len());
+    let mut allowed_versions = Vec::new();
+    let mut seen_versions = HashSet::new();
+
+    for ((f, version), key) in files.into_iter().zip(parsed_versions).zip(file_eval_keys) {
+        let idx = key_to_idx[&key];
+        if !decisions[idx].outcome.is_blocked() {
             if seen_versions.insert(version.clone()) {
                 allowed_versions.push(version);
             }
@@ -861,18 +1009,50 @@ async fn handle_simple_package(
         }
     }
 
-    let base_url = state.base_url(&headers);
-    let want_json = wants_pep691_json(&headers);
-
     let (content_type, payload) = if want_json {
-        match render_pep691_json(&normalized, &allowed_files, &allowed_versions, &base_url) {
-            Ok(bytes) => (MIME_SIMPLE_JSON, bytes),
+        match render_pep691_json(
+            &state,
+            &normalized,
+            &allowed_files,
+            &allowed_versions,
+            &base_url,
+        ) {
+            Ok(bytes) => (MIME_SIMPLE_JSON, Bytes::from(bytes)),
             Err(e) => return error_response(e),
         }
     } else {
-        let html = render_pep503_html(&normalized, &allowed_files, &base_url);
-        (MIME_SIMPLE_HTML, html.into_bytes())
+        let html = render_pep503_html(&state, &normalized, &allowed_files, &base_url);
+        (MIME_SIMPLE_HTML, Bytes::from(html.into_bytes()))
     };
+
+    let etag = compute_etag(&payload);
+    if can_use_rewritten_cache {
+        state.cache_rewritten_meta(
+            rewritten_key,
+            CachedRewrittenMeta {
+                payload: payload.clone(),
+                content_type: content_type.to_string(),
+                etag: etag.clone(),
+            },
+        );
+    }
+
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if etag_matches(inm, &etag) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &etag)
+                .header(
+                    HeaderName::from_static("x-pkgwall-cache"),
+                    cache_status.as_str(),
+                )
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
 
     let len = payload.len();
     let body = if method == Method::HEAD {
@@ -881,19 +1061,15 @@ async fn handle_simple_package(
         Body::from(payload)
     };
 
-    let mut builder = Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::ETAG, &etag)
         .header(
             HeaderName::from_static("x-pkgwall-cache"),
-            meta.cache_status.as_str(),
-        );
-    if let Some(ref etag) = meta.etag {
-        builder = builder.header(header::ETAG, etag);
-    }
-
-    builder
+            cache_status.as_str(),
+        )
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -916,12 +1092,35 @@ fn decode_upstream_url(encoded: &str) -> std::result::Result<String, String> {
     }
 }
 
+fn is_allowed_pypi_upstream_url(state: &ProtocolState, target_url: &str) -> bool {
+    if state.pypi_allowed_urls.contains_key(target_url) {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(target_url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("");
+    if host.eq_ignore_ascii_case("files.pythonhosted.org") && parsed.scheme() == "https" {
+        return true;
+    }
+    if let Ok(cfg_url) = Url::parse(&state.config.upstreams.pypi.url) {
+        if parsed.scheme() == cfg_url.scheme()
+            && parsed.host_str() == cfg_url.host_str()
+            && parsed.port_or_known_default() == cfg_url.port_or_known_default()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn handle_package_download(
     State(state): State<ProtocolState>,
     method: Method,
     Path((encoded_upstream, filename)): Path<(String, String)>,
     Query(query): Query<DownloadQuery>,
     headers: HeaderMap,
+    ctx: Option<axum::Extension<RequestContext>>,
 ) -> Response {
     if filename.is_empty()
         || filename.contains('/')
@@ -939,6 +1138,13 @@ async fn handle_package_download(
         Err(msg) => return error_response(PkgwallError::BadRequest(msg)),
     };
 
+    if !is_allowed_pypi_upstream_url(&state, &upstream_url) {
+        return error_response(PkgwallError::BadRequest(format!(
+            "disallowed PyPI upstream host in download URL: {upstream_url}"
+        )));
+    }
+
+    let caller = ctx.as_ref().map(|axum::Extension(c)| c);
     let (pkg_name, version) = extract_package_and_version_from_filename(&filename, None)
         .unwrap_or_else(|| ("unknown".to_string(), "0.0.0".to_string()));
     let cache_path = format!("pypi/packages/{pkg_name}/{filename}");
@@ -949,7 +1155,7 @@ async fn handle_package_download(
             Ok(d) => expected_digest = Some(d),
             Err(e) => return error_response(e),
         }
-    } else if let Some(entry) = digest_cache().get(&encoded_upstream) {
+    } else if let Some(entry) = state.pypi_digest_cache.get(&encoded_upstream) {
         expected_digest = Some(entry.clone());
     } else if let Ok(Some(artifact)) = state
         .metadata
@@ -961,6 +1167,7 @@ async fn handle_package_download(
 
     let mut eval_input = PackageEvaluationInput::new(Ecosystem::Pypi, &pkg_name, &version);
     eval_input.digest = expected_digest.as_ref().map(BlobDigest::prefixed);
+    apply_caller_context(&mut eval_input, caller);
 
     let decision = match state.firewall.evaluate(&eval_input).await {
         Ok(d) => d,
@@ -1451,8 +1658,8 @@ mod tests {
             })
         }
 
-        fn policy(&self) -> &PolicyConfig {
-            &self.policy
+        fn policy(&self) -> Arc<PolicyConfig> {
+            Arc::new(self.policy.clone())
         }
     }
 

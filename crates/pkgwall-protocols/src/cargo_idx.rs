@@ -1,9 +1,12 @@
-use crate::{error_response, stream_fetch_response, ProtocolState};
+use crate::{
+    apply_caller_context, compute_etag, error_response, etag_matches, load_cached_artifact_bytes,
+    stream_fetch_response, CachedRewrittenMeta, ProtocolState,
+};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::Router;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -11,7 +14,7 @@ use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use pkgwall_core::{
     BlobDigest, ByteRange, CacheStatus, Ecosystem, FetchRequest, FetchResponseMeta,
-    PackageEvaluationInput, PkgwallConfig, PkgwallError,
+    PackageEvaluationInput, PkgwallConfig, PkgwallError, RequestContext,
 };
 use serde_json::{json, Value};
 
@@ -23,11 +26,20 @@ pub fn router() -> Router<ProtocolState> {
     Router::new()
         .route("/index/config.json", get(get_config))
         .route("/index/{*path}", get(get_index_entry))
+        .route("/api/v1/crates/new", put(handle_cargo_new))
         .route(
             "/api/v1/crates/{name}/{version}/download",
             get(download_crate_api),
         )
         .route("/crates/{name}/{file}", get(download_crate_alt))
+}
+
+async fn handle_cargo_new(
+    State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
+    body: Body,
+) -> Response {
+    crate::hosted::handle_cargo_publish(&state, body, caller.as_ref().map(|Extension(c)| c)).await
 }
 
 /// `GET /cargo/index/config.json` (RFC 2789).
@@ -64,6 +76,7 @@ async fn get_config(
 /// `GET` / `HEAD /cargo/index/{*path}` (RFC 2789 sparse index prefix files).
 async fn get_index_entry(
     State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
     method: Method,
     headers: HeaderMap,
     Path(raw_path): Path<String>,
@@ -77,30 +90,87 @@ async fn get_index_entry(
     let upstream_url = format!("{upstream_base}/{normalized_path}");
     let cache_path = format!("index/{normalized_path}");
 
-    let mut req = FetchRequest::new(Ecosystem::Cargo, &cache_path, upstream_url, &crate_name);
-    req.headers = build_upstream_headers(&state.config, &headers);
-    req.metadata_ttl_secs = Some(state.config.upstreams.cargo.metadata_ttl_secs);
-    req.stale_while_revalidate_secs = state.config.upstreams.cargo.stale_while_revalidate_secs;
-    req.default_content_type = "text/plain; charset=utf-8".to_string();
-    req.is_immutable_blob = false;
+    let (meta, raw_bytes) = if let Some((art, bytes)) =
+        load_cached_artifact_bytes(&state, Ecosystem::Cargo, &cache_path, MAX_INDEX_BYTES).await
+    {
+        if art.expires_at.is_none() {
+            let meta = FetchResponseMeta {
+                status: 200,
+                content_type: art.content_type,
+                content_length: Some(bytes.len() as u64),
+                total_size: Some(bytes.len() as u64),
+                range_resolved: None,
+                etag: Some(compute_etag(&bytes)),
+                cache_status: CacheStatus::Hit,
+                digest: Some(art.digest),
+                extra_headers: HeaderMap::new(),
+            };
+            (meta, bytes)
+        } else {
+            let mut req =
+                FetchRequest::new(Ecosystem::Cargo, &cache_path, upstream_url, &crate_name);
+            req.headers = build_upstream_headers(&state.config, &headers);
+            req.metadata_ttl_secs = Some(state.config.upstreams.cargo.metadata_ttl_secs);
+            req.stale_while_revalidate_secs =
+                state.config.upstreams.cargo.stale_while_revalidate_secs;
+            req.default_content_type = "text/plain; charset=utf-8".to_string();
+            req.is_immutable_blob = false;
+            match state.proxy.fetch_bytes(req, MAX_INDEX_BYTES).await {
+                Ok(res) => res,
+                Err(e) => return error_response(e),
+            }
+        }
+    } else {
+        let mut req = FetchRequest::new(Ecosystem::Cargo, &cache_path, upstream_url, &crate_name);
+        req.headers = build_upstream_headers(&state.config, &headers);
+        req.metadata_ttl_secs = Some(state.config.upstreams.cargo.metadata_ttl_secs);
+        req.stale_while_revalidate_secs = state.config.upstreams.cargo.stale_while_revalidate_secs;
+        req.default_content_type = "text/plain; charset=utf-8".to_string();
+        req.is_immutable_blob = false;
 
-    let (meta, raw_bytes) = match state.proxy.fetch_bytes(req, MAX_INDEX_BYTES).await {
-        Ok(res) => res,
-        Err(e) => return error_response(e),
+        match state.proxy.fetch_bytes(req, MAX_INDEX_BYTES).await {
+            Ok(res) => res,
+            Err(e) => return error_response(e),
+        }
     };
 
-    let (filtered_bytes, modified) =
-        match filter_index_ndjson(&state, &crate_name, &raw_bytes).await {
+    let policy_gen = state.firewall.policy_generation();
+    let raw_digest_hex = meta
+        .digest
+        .as_ref()
+        .map(|d| d.hex().to_string())
+        .unwrap_or_else(|| BlobDigest::from_bytes(&raw_bytes).hex().to_string());
+    let rewrite_key = format!("cargo:{normalized_path}:{policy_gen}:{raw_digest_hex}");
+
+    let (filtered_bytes, etag) = if let Some(cached) = state.rewritten_meta_cache.get(&rewrite_key)
+    {
+        (cached.payload.clone(), cached.etag.clone())
+    } else {
+        let (bytes, modified) = match filter_index_ndjson(
+            &state,
+            &crate_name,
+            &raw_bytes,
+            caller.as_ref().map(|Extension(c)| c),
+        )
+        .await
+        {
             Ok(res) => res,
             Err(e) => return error_response(e),
         };
-
-    let etag = if !modified {
-        meta.etag
-            .clone()
-            .unwrap_or_else(|| compute_etag(&filtered_bytes))
-    } else {
-        compute_etag(&filtered_bytes)
+        let computed_etag = if !modified {
+            meta.etag.clone().unwrap_or_else(|| compute_etag(&bytes))
+        } else {
+            compute_etag(&bytes)
+        };
+        state.cache_rewritten_meta(
+            rewrite_key,
+            CachedRewrittenMeta {
+                payload: bytes.clone(),
+                content_type: "text/plain; charset=utf-8".to_string(),
+                etag: computed_etag.clone(),
+            },
+        );
+        (bytes, computed_etag)
     };
 
     if let Some(if_none_match) = headers
@@ -143,16 +213,26 @@ async fn get_index_entry(
 /// `GET` / `HEAD /cargo/api/v1/crates/{name}/{version}/download`.
 async fn download_crate_api(
     State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
     method: Method,
     headers: HeaderMap,
     Path((name, version)): Path<(String, String)>,
 ) -> Response {
-    serve_crate_download(state, method, headers, name, version).await
+    serve_crate_download(
+        state,
+        caller.as_ref().map(|Extension(c)| c).cloned(),
+        method,
+        headers,
+        name,
+        version,
+    )
+    .await
 }
 
 /// `GET` / `HEAD /cargo/crates/{name}/{file}` where `file` is `{name}-{version}.crate`.
 async fn download_crate_alt(
     State(state): State<ProtocolState>,
+    caller: Option<Extension<RequestContext>>,
     method: Method,
     headers: HeaderMap,
     Path((name, file)): Path<(String, String)>,
@@ -176,11 +256,20 @@ async fn download_crate_alt(
             "crate file {file} must end with .crate"
         )));
     };
-    serve_crate_download(state, method, headers, name, version.to_string()).await
+    serve_crate_download(
+        state,
+        caller.as_ref().map(|Extension(c)| c).cloned(),
+        method,
+        headers,
+        name,
+        version.to_string(),
+    )
+    .await
 }
 
 async fn serve_crate_download(
     state: ProtocolState,
+    caller: Option<RequestContext>,
     method: Method,
     headers: HeaderMap,
     name: String,
@@ -206,6 +295,7 @@ async fn serve_crate_download(
     let mut eval_input = PackageEvaluationInput::new(Ecosystem::Cargo, &name, &version);
     eval_input.digest = expected_digest.as_ref().map(|d| d.hex().to_string());
     eval_input.published_at = published_at;
+    apply_caller_context(&mut eval_input, caller.as_ref());
 
     let decision = match state.firewall.evaluate(&eval_input).await {
         Ok(d) => d,
@@ -371,33 +461,35 @@ async fn filter_index_ndjson(
     state: &ProtocolState,
     fallback_name: &str,
     raw_bytes: &[u8],
+    caller: Option<&RequestContext>,
 ) -> Result<(Bytes, bool), PkgwallError> {
     let text = std::str::from_utf8(raw_bytes).map_err(|e| PkgwallError::Upstream {
         status: 502,
         message: format!("cargo index is not valid UTF-8: {e}"),
     })?;
 
-    let mut out = String::with_capacity(raw_bytes.len());
-    let mut modified = false;
+    let mut parsed_lines: Vec<Value> = Vec::new();
+    let mut eval_indices: Vec<usize> = Vec::new();
+    let mut eval_inputs: Vec<PackageEvaluationInput> = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let mut val: Value = serde_json::from_str(trimmed).map_err(|e| PkgwallError::Upstream {
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| PkgwallError::Upstream {
             status: 502,
             message: format!("invalid NDJSON line in cargo index: {e}"),
         })?;
 
-        if let Some(obj) = val.as_object_mut() {
+        if let Some(obj) = val.as_object() {
             let pkg_name = obj
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or(fallback_name)
                 .to_string();
 
-            if let Some(vers) = obj.get("vers").and_then(|v| v.as_str()).map(str::to_string) {
+            if let Some(vers) = obj.get("vers").and_then(|v| v.as_str()) {
                 let cksum = obj
                     .get("cksum")
                     .and_then(|v| v.as_str())
@@ -408,29 +500,45 @@ async fn filter_index_ndjson(
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.with_timezone(&Utc));
 
-                let mut eval_input =
-                    PackageEvaluationInput::new(Ecosystem::Cargo, &pkg_name, &vers);
+                let mut eval_input = PackageEvaluationInput::new(Ecosystem::Cargo, &pkg_name, vers);
                 eval_input.digest = cksum;
                 eval_input.published_at = pubtime;
-
-                let decision = state.firewall.evaluate(&eval_input).await?;
-                if decision.outcome.is_blocked() {
-                    let was_yanked = obj.get("yanked").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if !was_yanked {
-                        modified = true;
-                    }
-                    obj.insert("yanked".to_string(), Value::Bool(true));
-                }
+                apply_caller_context(&mut eval_input, caller);
+                eval_indices.push(parsed_lines.len());
+                eval_inputs.push(eval_input);
             }
         }
+        parsed_lines.push(val);
+    }
 
-        let serialized = serde_json::to_string(&val)
+    let decisions = state.firewall.evaluate_batch(&eval_inputs).await?;
+    let mut modified = false;
+
+    for (idx, decision) in eval_indices.into_iter().zip(decisions) {
+        if decision.outcome.is_blocked() {
+            if let Some(obj) = parsed_lines[idx].as_object_mut() {
+                let was_yanked = obj.get("yanked").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !was_yanked {
+                    modified = true;
+                }
+                obj.insert("yanked".to_string(), Value::Bool(true));
+            }
+        }
+    }
+
+    if !modified {
+        return Ok((Bytes::copy_from_slice(raw_bytes), false));
+    }
+
+    let mut out = String::with_capacity(raw_bytes.len());
+    for val in &parsed_lines {
+        let serialized = serde_json::to_string(val)
             .map_err(|e| PkgwallError::Internal(format!("failed to serialize index line: {e}")))?;
         out.push_str(&serialized);
         out.push('\n');
     }
 
-    Ok((Bytes::from(out), modified))
+    Ok((Bytes::from(out), true))
 }
 
 async fn lookup_cached_index_entry(
@@ -492,27 +600,6 @@ async fn lookup_cached_index_entry(
     }
 
     (None, None)
-}
-
-fn compute_etag(bytes: &[u8]) -> String {
-    format!("\"{}\"", BlobDigest::from_bytes(bytes).hex())
-}
-
-fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
-    let norm_current = normalize_weak_etag(current_etag);
-    if_none_match.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
-        trimmed == "*" || normalize_weak_etag(trimmed) == norm_current
-    })
-}
-
-fn normalize_weak_etag(tag: &str) -> &str {
-    let trimmed = tag.trim();
-    trimmed
-        .strip_prefix("W/")
-        .or_else(|| trimmed.strip_prefix("w/"))
-        .unwrap_or(trimmed)
-        .trim()
 }
 
 fn head_response_from_meta(meta: FetchResponseMeta) -> Response {
@@ -1074,8 +1161,8 @@ mod tests {
             })
         }
 
-        fn policy(&self) -> &PolicyConfig {
-            &self.policy
+        fn policy(&self) -> std::sync::Arc<PolicyConfig> {
+            std::sync::Arc::new(self.policy.clone())
         }
     }
 

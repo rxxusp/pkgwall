@@ -14,20 +14,20 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Graham Richards"]
 
 [workspace.dependencies]
-pkgwall-core = { version = "1.0.1", path = "crates/pkgwall-core" }
-pkgwall-storage = { version = "1.0.1", path = "crates/pkgwall-storage" }
-pkgwall-meta = { version = "1.0.1", path = "crates/pkgwall-meta" }
-pkgwall-firewall = { version = "1.0.1", path = "crates/pkgwall-firewall" }
-pkgwall-proxy = { version = "1.0.1", path = "crates/pkgwall-proxy" }
-pkgwall-protocols = { version = "1.0.1", path = "crates/pkgwall-protocols" }
-pkgwall-server = { version = "1.0.1", path = "crates/pkgwall-server" }
-pkgwall-tui = { version = "1.0.1", path = "crates/pkgwall-tui" }
+pkgwall-core = { version = "1.1.0", path = "crates/pkgwall-core" }
+pkgwall-storage = { version = "1.1.0", path = "crates/pkgwall-storage" }
+pkgwall-meta = { version = "1.1.0", path = "crates/pkgwall-meta" }
+pkgwall-firewall = { version = "1.1.0", path = "crates/pkgwall-firewall" }
+pkgwall-proxy = { version = "1.1.0", path = "crates/pkgwall-proxy" }
+pkgwall-protocols = { version = "1.1.0", path = "crates/pkgwall-protocols" }
+pkgwall-server = { version = "1.1.0", path = "crates/pkgwall-server" }
+pkgwall-tui = { version = "1.1.0", path = "crates/pkgwall-tui" }
 
 # Async & HTTP
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "signal", "sync", "time", "process"] }
@@ -43,7 +43,9 @@ hyper = { version = "1.5", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16"
 tokio-rustls = "0.26"
+webpki-roots = "1.0"
 url = "2.5"
 percent-encoding = "2.3"
 

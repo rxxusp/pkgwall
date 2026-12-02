@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `1.0.x` | Yes |
+| `1.1.x` | Yes |
 
 ## Reporting a Vulnerability
 
@@ -24,7 +24,7 @@ We aim to acknowledge reports within 48 hours and provide a coordinated disclosu
 
 ## Verifying Official Releases (Cosign + SBOM + SLSA Level 3)
 
-Every `pkgwall` release (`v1.0.1+`) publishes:
+Every `pkgwall` release (`v1.1.0+`) publishes:
 1. **SHA-256 checksums** (`SHA256SUMS.txt`)
 2. **Cosign / Sigstore keyless OIDC signatures** (`*.sigstore.json` bundles for every binary archive, SBOM, and `SHA256SUMS.txt`, plus container image digest signing)
 3. **CycloneDX (`*.cdx.json`) and SPDX (`*.spdx.json`) SBOMs**
@@ -50,9 +50,9 @@ gh attestation verify pkgwall-x86_64-unknown-linux-musl.tar.gz --repo rxxusp/pkg
 cosign verify \
   --certificate-identity-regexp "^https://github.com/rxxusp/pkgwall/.github/workflows/release.yml@" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  ghcr.io/rxxusp/pkgwall:1.0.1
+  ghcr.io/rxxusp/pkgwall:1.1.0
 
-gh attestation verify oci://ghcr.io/rxxusp/pkgwall:1.0.1 --repo rxxusp/pkgwall
+gh attestation verify oci://ghcr.io/rxxusp/pkgwall:1.1.0 --repo rxxusp/pkgwall
 ```
 
 ---

@@ -411,8 +411,8 @@ impl FirewallEvaluator for MockFirewall {
         Ok(ev)
     }
 
-    fn policy(&self) -> &PolicyConfig {
-        &self.policy
+    fn policy(&self) -> Arc<PolicyConfig> {
+        Arc::new(self.policy.clone())
     }
 }
 
@@ -1158,4 +1158,241 @@ async fn tls_and_mtls_serve_on_listener() {
 
     let _ = tx.send(());
     srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_check_batch_hot_reload_push_rbac_and_client_ip_audit() {
+    struct LiveFirewall {
+        policy: std::sync::RwLock<PolicyConfig>,
+        generation: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait]
+    impl FirewallEvaluator for LiveFirewall {
+        async fn evaluate(
+            &self,
+            input: &PackageEvaluationInput,
+        ) -> pkgwall_core::Result<FirewallDecision> {
+            let deny_gpl = self
+                .policy
+                .read()
+                .unwrap()
+                .license
+                .deny
+                .iter()
+                .any(|d| Some(d.as_str()) == input.license.as_deref());
+            if deny_gpl {
+                Ok(FirewallDecision {
+                    outcome: DecisionOutcome::Block,
+                    ecosystem: input.ecosystem,
+                    package_name: input.package_name.clone(),
+                    version: input.version.clone(),
+                    violations: vec![pkgwall_core::PolicyViolation {
+                        rule_id: "license.denied".into(),
+                        category: pkgwall_core::ViolationCategory::License,
+                        severity: pkgwall_core::Severity::High,
+                        message: "denied license".into(),
+                        reference_url: None,
+                        advisory_id: None,
+                    }],
+                    waiver_id: None,
+                    evaluated_at: Utc::now(),
+                })
+            } else {
+                Ok(FirewallDecision::allow(
+                    input.ecosystem,
+                    &input.package_name,
+                    &input.version,
+                ))
+            }
+        }
+
+        async fn record_decision(
+            &self,
+            input: &PackageEvaluationInput,
+            decision: &FirewallDecision,
+        ) -> pkgwall_core::Result<AuditEvent> {
+            let mut ev = AuditEvent {
+                seq: 0,
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Utc::now(),
+                ecosystem: input.ecosystem,
+                package_name: input.package_name.clone(),
+                version: Some(input.version.clone()),
+                action: "pull".into(),
+                outcome: decision.outcome,
+                rule_ids: Vec::new(),
+                reason: decision.summary(),
+                actor: input.requested_by.clone(),
+                client_ip: input.source_ip.clone(),
+                waiver_id: None,
+                digest: input.digest.clone(),
+                prev_hash: AuditEvent::GENESIS_HASH.to_string(),
+                event_hash: String::new(),
+            };
+            ev.event_hash = ev.compute_hash();
+            Ok(ev)
+        }
+
+        fn policy(&self) -> Arc<PolicyConfig> {
+            Arc::new(self.policy.read().unwrap().clone())
+        }
+
+        fn policy_generation(&self) -> u64 {
+            self.generation.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn reload_policy(&self, new_policy: PolicyConfig) -> pkgwall_core::Result<()> {
+            *self.policy.write().unwrap() = new_policy;
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("pkgwall.toml");
+
+    let mut cfg = PkgwallConfig::default();
+    cfg.auth.enabled = true;
+    cfg.auth.allow_anonymous_pulls = false;
+    cfg.auth.tokens = vec![
+        pkgwall_core::ApiTokenConfig {
+            id: "pull-only".into(),
+            name: "Pull Only".into(),
+            sha256_hash: hash_token_hex("pull-tok"),
+            scopes: vec!["pull:npm".into()],
+        },
+        pkgwall_core::ApiTokenConfig {
+            id: "push-admin".into(),
+            name: "Push & Policy Admin".into(),
+            sha256_hash: hash_token_hex("push-tok"),
+            scopes: vec![
+                "push:npm".into(),
+                "admin:policy".into(),
+                "admin:audit".into(),
+            ],
+        },
+    ];
+    cfg.policy.license.enabled = true;
+    cfg.policy.license.deny = vec!["GPL-3.0-only".into()];
+    std::fs::write(&cfg_path, cfg.to_toml_string().unwrap()).unwrap();
+
+    let config = Arc::new(cfg.clone());
+    let storage = Arc::new(MockBlobStore::new(tmp.path().to_path_buf()));
+    let metadata = Arc::new(MockMetadataStore::new());
+    let proxy = Arc::new(MockProxyEngine { airgapped: false });
+    let firewall = Arc::new(LiveFirewall {
+        policy: std::sync::RwLock::new(config.policy.clone()),
+        generation: std::sync::atomic::AtomicU64::new(1),
+    });
+    let telemetry = Arc::new(Telemetry::new());
+    let state = ServerState::with_config_path(
+        config,
+        storage,
+        metadata.clone(),
+        proxy,
+        firewall,
+        telemetry,
+        Some(cfg_path.clone()),
+    );
+    let app = build_router(state);
+
+    // 1. pull:npm token gets 403 Forbidden on PUT /npm/private-pkg; push:npm succeeds!
+    let npm_put_body = serde_json::json!({
+        "name": "private-pkg",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": { "name": "private-pkg", "version": "1.0.0", "license": "MIT", "dist": {} }
+        }
+    })
+    .to_string();
+    let res_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/npm/private-pkg")
+                .header(header::AUTHORIZATION, "Bearer pull-tok")
+                .body(Body::from(npm_put_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let res_push_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/npm/private-pkg")
+                .header(header::AUTHORIZATION, "Bearer push-tok")
+                .body(Body::from(npm_put_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_push_ok.status(), StatusCode::CREATED);
+
+    // 2. POST /api/v1/policy/check-batch
+    let mut bad_in = PackageEvaluationInput::new(Ecosystem::Npm, "gpl-lib", "1.0.0");
+    bad_in.license = Some("GPL-3.0-only".into());
+    let ok_in = PackageEvaluationInput::new(Ecosystem::Npm, "mit-lib", "1.0.0");
+    let batch_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/policy/check-batch")
+                .header(header::AUTHORIZATION, "Bearer push-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&vec![bad_in.clone(), ok_in]).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_res.status(), StatusCode::OK);
+    let decisions: Vec<FirewallDecision> = serde_json::from_slice(
+        &axum::body::to_bytes(batch_res.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decisions[0].outcome, DecisionOutcome::Block);
+    assert_eq!(decisions[1].outcome, DecisionOutcome::Allow);
+
+    // 3. Modify pkgwall.toml on disk & POST /api/v1/policy/reload with X-Forwarded-For
+    let mut updated_cfg = cfg;
+    updated_cfg.policy.license.deny.clear();
+    std::fs::write(&cfg_path, updated_cfg.to_toml_string().unwrap()).unwrap();
+
+    let reload_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/policy/reload")
+                .header(header::AUTHORIZATION, "Bearer push-tok")
+                .header("x-forwarded-for", "203.0.113.42, 10.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload_res.status(), StatusCode::OK);
+    let reload_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(reload_res.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reload_json["generation"], 2);
+
+    // Confirm client_ip propagated into the chained policy_reload audit event!
+    let events = metadata.all_audit_events_ordered().await.unwrap();
+    let reload_ev = events.iter().find(|e| e.action == "policy_reload").unwrap();
+    assert_eq!(reload_ev.client_ip.as_deref(), Some("203.0.113.42"));
 }

@@ -6,7 +6,131 @@ use pkgwall_core::{
     AdvisoryRecord, AuditEvent, AuditQuery, BlobDigest, CacheStats, CachedArtifact,
     DecisionOutcome, Ecosystem, MetadataStore, PkgwallError, Result, Severity, WaiverRecord,
 };
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream as PgTlsStream};
 use tokio_postgres::{NoTls, Row};
+use tokio_rustls::TlsConnector;
+
+#[derive(Clone)]
+struct RustlsMakeTlsConnect {
+    config: Arc<ClientConfig>,
+}
+
+struct RustlsTlsConnect {
+    connector: TlsConnector,
+    domain: ServerName<'static>,
+}
+
+struct RustlsPgStream<S>(tokio_rustls::client::TlsStream<S>);
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RustlsPgStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RustlsPgStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PgTlsStream for RustlsPgStream<S> {
+    fn channel_binding(&self) -> ChannelBinding {
+        ChannelBinding::none()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConnect<S> for RustlsTlsConnect {
+    type Stream = RustlsPgStream<S>;
+    type Error = io::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Stream, Self::Error>> + Send>>;
+
+    fn connect(self, stream: S) -> Self::Future {
+        Box::pin(async move {
+            let tls = self.connector.connect(self.domain, stream).await?;
+            Ok(RustlsPgStream(tls))
+        })
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MakeTlsConnect<S>
+    for RustlsMakeTlsConnect
+{
+    type Stream = RustlsPgStream<S>;
+    type TlsConnect = RustlsTlsConnect;
+    type Error = io::Error;
+
+    fn make_tls_connect(
+        &mut self,
+        hostname: &str,
+    ) -> std::result::Result<Self::TlsConnect, Self::Error> {
+        let domain = ServerName::try_from(hostname.to_string())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+        Ok(RustlsTlsConnect {
+            connector: TlsConnector::from(Arc::clone(&self.config)),
+            domain,
+        })
+    }
+}
+
+fn build_pg_rustls_config(ca_cert_path: Option<&Path>) -> Result<Arc<ClientConfig>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut root_store = RootCertStore::empty();
+    if let Some(ca_path) = ca_cert_path {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
+            .map_err(|e| {
+                PkgwallError::Config(format!(
+                    "failed to open postgres CA cert {}: {e}",
+                    ca_path.display()
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| {
+                PkgwallError::Config(format!(
+                    "failed to parse postgres CA cert {}: {e}",
+                    ca_path.display()
+                ))
+            })?;
+        for cert in certs {
+            root_store.add(cert).map_err(|e| {
+                PkgwallError::Config(format!("invalid postgres CA certificate: {e}"))
+            })?;
+        }
+    } else {
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let cfg = ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
 
 /// Fleet / HA PostgreSQL metadata store backed by `deadpool-postgres` and `tokio-postgres`.
 #[derive(Clone)]
@@ -17,17 +141,48 @@ pub struct PostgresMetadataStore {
 impl PostgresMetadataStore {
     /// Connects to PostgreSQL, initializes connection pool, and runs idempotent schema migrations.
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self> {
+        Self::connect_with_options(url, max_connections, false, None).await
+    }
+
+    /// Connects to PostgreSQL with optional rustls TLS and custom CA bundle.
+    pub async fn connect_with_options(
+        url: &str,
+        max_connections: u32,
+        tls: bool,
+        ca_cert_path: Option<&Path>,
+    ) -> Result<Self> {
         let pg_cfg: tokio_postgres::Config = url
             .parse()
             .map_err(|e| PkgwallError::Config(format!("invalid postgres URL: {e}")))?;
         let mgr_cfg = ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         };
-        let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
-        let pool = Pool::builder(mgr)
-            .max_size(max_connections.max(1) as usize)
-            .build()
-            .map_err(|e| PkgwallError::Metadata(format!("failed building postgres pool: {e}")))?;
+        let lower_url = url.to_ascii_lowercase();
+        let use_tls = tls
+            || ca_cert_path.is_some()
+            || lower_url.contains("sslmode=require")
+            || lower_url.contains("sslmode=verify-ca")
+            || lower_url.contains("sslmode=verify-full");
+
+        let pool = if use_tls {
+            let tls_cfg = build_pg_rustls_config(ca_cert_path)?;
+            let make_tls = RustlsMakeTlsConnect { config: tls_cfg };
+            let mgr = Manager::from_config(pg_cfg, make_tls, mgr_cfg);
+            Pool::builder(mgr)
+                .max_size(max_connections.max(1) as usize)
+                .build()
+                .map_err(|e| {
+                    PkgwallError::Metadata(format!("failed building postgres pool: {e}"))
+                })?
+        } else {
+            let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
+            Pool::builder(mgr)
+                .max_size(max_connections.max(1) as usize)
+                .build()
+                .map_err(|e| {
+                    PkgwallError::Metadata(format!("failed building postgres pool: {e}"))
+                })?
+        };
 
         let store = Self { pool };
         store.migrate().await?;
@@ -338,6 +493,46 @@ impl MetadataStore for PostgresMetadataStore {
             )
             .await
             .map_err(|e| PkgwallError::Metadata(format!("record_hit failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn record_hits_batch(
+        &self,
+        hits: &[(Ecosystem, String, u64, DateTime<Utc>)],
+    ) -> Result<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let mut client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("postgres pool error: {e}")))?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("record_hits_batch tx failed: {e}")))?;
+        let stmt = tx
+            .prepare(
+                "UPDATE artifacts
+                 SET hit_count = hit_count + $1, last_accessed_at = $2
+                 WHERE ecosystem = $3 AND path = $4",
+            )
+            .await
+            .map_err(|e| {
+                PkgwallError::Metadata(format!("record_hits_batch prepare failed: {e}"))
+            })?;
+        for (eco, path, count, ts) in hits {
+            let count_i64 = (*count).min(i64::MAX as u64) as i64;
+            tx.execute(&stmt, &[&count_i64, ts, &eco.as_str(), path])
+                .await
+                .map_err(|e| {
+                    PkgwallError::Metadata(format!("record_hits_batch execute failed: {e}"))
+                })?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("record_hits_batch commit failed: {e}")))?;
         Ok(())
     }
 
@@ -672,6 +867,69 @@ impl MetadataStore for PostgresMetadataStore {
         Ok(row.get(0))
     }
 
+    async fn append_chained_audit_event(&self, mut event: AuditEvent) -> Result<AuditEvent> {
+        let mut client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("postgres pool error: {e}")))?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("audit chain tx failed: {e}")))?;
+        tx.batch_execute("LOCK TABLE audit_events IN EXCLUSIVE MODE")
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("audit chain lock failed: {e}")))?;
+        let prev_row = tx
+            .query_opt(
+                "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
+                &[],
+            )
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("last_audit_hash failed: {e}")))?;
+        event.prev_hash = prev_row
+            .map(|r| r.get::<_, String>(0))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| AuditEvent::GENESIS_HASH.to_string());
+        event.event_hash = event.compute_hash();
+        let rule_ids_val = serde_json::to_value(&event.rule_ids)
+            .map_err(|e| PkgwallError::Metadata(format!("failed serializing rule_ids: {e}")))?;
+        let row = tx
+            .query_one(
+                "INSERT INTO audit_events (
+                    id, timestamp, ecosystem, package_name, version, action, outcome,
+                    rule_ids, reason, actor, client_ip, waiver_id, digest, prev_hash, event_hash
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                RETURNING seq",
+                &[
+                    &event.id,
+                    &event.timestamp,
+                    &event.ecosystem.as_str(),
+                    &event.package_name,
+                    &event.version,
+                    &event.action,
+                    &event.outcome.as_str(),
+                    &rule_ids_val,
+                    &event.reason,
+                    &event.actor,
+                    &event.client_ip,
+                    &event.waiver_id,
+                    &event.digest,
+                    &event.prev_hash,
+                    &event.event_hash,
+                ],
+            )
+            .await
+            .map_err(|e| {
+                PkgwallError::Metadata(format!("append_chained_audit_event failed: {e}"))
+            })?;
+        event.seq = row.get(0);
+        tx.commit().await.map_err(|e| {
+            PkgwallError::Metadata(format!("append_chained_audit_event commit failed: {e}"))
+        })?;
+        Ok(event)
+    }
+
     async fn last_audit_hash(&self) -> Result<String> {
         let client = self
             .pool
@@ -775,6 +1033,34 @@ impl MetadataStore for PostgresMetadataStore {
             )
             .await
             .map_err(|e| PkgwallError::Metadata(format!("all_audit_events_ordered failed: {e}")))?;
+        rows.iter().map(row_to_audit).collect()
+    }
+
+    async fn list_audit_events_after_seq(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| PkgwallError::Metadata(format!("postgres pool error: {e}")))?;
+        let lim = limit.min(i64::MAX as usize) as i64;
+        let rows = client
+            .query(
+                "SELECT seq, id, timestamp, ecosystem, package_name, version, action, outcome,
+                        rule_ids, reason, actor, client_ip, waiver_id, digest, prev_hash, event_hash
+                 FROM audit_events
+                 WHERE seq > $1
+                 ORDER BY seq ASC
+                 LIMIT $2",
+                &[&after_seq, &lim],
+            )
+            .await
+            .map_err(|e| {
+                PkgwallError::Metadata(format!("list_audit_events_after_seq failed: {e}"))
+            })?;
         rows.iter().map(row_to_audit).collect()
     }
 

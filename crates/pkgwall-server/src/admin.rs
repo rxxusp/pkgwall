@@ -5,13 +5,14 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use pkgwall_core::{
     AuditEvent, AuditQuery, CacheStats, DecisionOutcome, Ecosystem, EnforcementMode,
-    FirewallDecision, PackageEvaluationInput, PkgwallError, TelemetrySnapshot, WaiverRecord,
+    FirewallDecision, PackageEvaluationInput, PkgwallConfig, PkgwallError, PolicyConfig,
+    RequestContext, TelemetrySnapshot, WaiverRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 use crate::auth::AuthIdentity;
-use crate::metrics::current_rss_bytes;
+use crate::metrics::cached_rss_bytes;
 use crate::ServerState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +100,7 @@ pub async fn stats_handler(
     Ok(Json(ServerStatsResponse {
         telemetry,
         cache,
-        rss_bytes: current_rss_bytes(),
+        rss_bytes: cached_rss_bytes().await,
         airgapped: state.config.server.airgapped,
         policy_mode: state.config.policy.mode,
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -171,8 +172,59 @@ pub async fn audit_list_handler(
 pub async fn audit_verify_handler(
     State(state): State<ServerState>,
 ) -> Result<Json<AuditChainVerification>, ApiError> {
-    let events = state.metadata.all_audit_events_ordered().await?;
-    Ok(Json(verify_audit_chain(&events)))
+    const PAGE_SIZE: usize = 1000;
+    let mut after_seq: i64 = 0;
+    let mut expected_prev = AuditEvent::GENESIS_HASH.to_string();
+    let mut total_events: usize = 0;
+
+    loop {
+        let batch = state
+            .metadata
+            .list_audit_events_after_seq(after_seq, PAGE_SIZE)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        for event in &batch {
+            total_events += 1;
+            after_seq = event.seq;
+            if event.prev_hash != expected_prev {
+                return Ok(Json(AuditChainVerification {
+                    valid: false,
+                    total_events,
+                    first_invalid_seq: Some(event.seq),
+                    error: Some(format!(
+                        "seq {} prev_hash mismatch: expected {}, got {}",
+                        event.seq, expected_prev, event.prev_hash
+                    )),
+                }));
+            }
+            let computed = event.compute_hash();
+            if event.event_hash != computed {
+                return Ok(Json(AuditChainVerification {
+                    valid: false,
+                    total_events,
+                    first_invalid_seq: Some(event.seq),
+                    error: Some(format!(
+                        "seq {} event_hash mismatch: expected {}, got {}",
+                        event.seq, computed, event.event_hash
+                    )),
+                }));
+            }
+            expected_prev = event.event_hash.clone();
+        }
+        if batch_len < PAGE_SIZE {
+            break;
+        }
+    }
+
+    Ok(Json(AuditChainVerification {
+        valid: true,
+        total_events,
+        first_invalid_seq: None,
+        error: None,
+    }))
 }
 
 pub async fn waivers_list_handler(
@@ -186,6 +238,7 @@ pub async fn waivers_list_handler(
 pub async fn waivers_create_handler(
     State(state): State<ServerState>,
     identity: Option<Extension<AuthIdentity>>,
+    caller: Option<Extension<RequestContext>>,
     Json(req): Json<CreateWaiverRequest>,
 ) -> Result<(StatusCode, Json<WaiverRecord>), ApiError> {
     if req.package_pattern.trim().is_empty() {
@@ -211,6 +264,7 @@ pub async fn waivers_create_handler(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| identity.as_ref().map(|Extension(id)| id.subject.clone()))
         .unwrap_or_else(|| "admin".to_string());
+    let client_ip = caller.and_then(|Extension(c)| c.client_ip);
 
     let waiver = WaiverRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -244,6 +298,7 @@ pub async fn waivers_create_handler(
             waiver.reason
         ),
         Some(actor),
+        client_ip,
         Some(waiver.id.clone()),
     )
     .await;
@@ -254,6 +309,7 @@ pub async fn waivers_create_handler(
 pub async fn waivers_delete_handler(
     State(state): State<ServerState>,
     identity: Option<Extension<AuthIdentity>>,
+    caller: Option<Extension<RequestContext>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let existing = state
@@ -273,6 +329,7 @@ pub async fn waivers_delete_handler(
     let actor = identity
         .map(|Extension(i)| i.subject)
         .unwrap_or_else(|| "admin".to_string());
+    let client_ip = caller.and_then(|Extension(c)| c.client_ip);
     let (eco, pkg, ver, rule_ids) = match existing {
         Some(w) => (
             w.ecosystem,
@@ -293,6 +350,7 @@ pub async fn waivers_delete_handler(
         rule_ids,
         format!("Revoked waiver {id} (revoked_by={actor})"),
         Some(actor),
+        client_ip,
         Some(id.clone()),
     )
     .await;
@@ -312,6 +370,66 @@ pub async fn policy_check_handler(
     Ok(Json(decision))
 }
 
+pub async fn policy_check_batch_handler(
+    State(state): State<ServerState>,
+    Json(inputs): Json<Vec<PackageEvaluationInput>>,
+) -> Result<Json<Vec<FirewallDecision>>, ApiError> {
+    if inputs.len() > 10_000 {
+        return Err(ApiError(PkgwallError::BadRequest(format!(
+            "batch size {} exceeds maximum of 10000 items",
+            inputs.len()
+        ))));
+    }
+    let decisions = state.firewall.evaluate_batch(&inputs).await?;
+    Ok(Json(decisions))
+}
+
+pub async fn policy_reload_handler(
+    State(state): State<ServerState>,
+    identity: Option<Extension<AuthIdentity>>,
+    caller: Option<Extension<RequestContext>>,
+    maybe_body: Option<Json<PolicyConfig>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let new_policy = if let Some(Json(policy)) = maybe_body {
+        policy
+    } else if let Some(ref cfg_path) = state.config_path {
+        let cfg = PkgwallConfig::from_file(cfg_path)?;
+        cfg.policy
+    } else {
+        return Err(ApiError(PkgwallError::BadRequest(
+            "server has no config_path configured and no PolicyConfig body was supplied".into(),
+        )));
+    };
+
+    state.firewall.reload_policy(new_policy)?;
+    let generation = state.firewall.policy_generation();
+
+    let actor = identity
+        .map(|Extension(i)| i.subject)
+        .unwrap_or_else(|| "admin".to_string());
+    let client_ip = caller.and_then(|Extension(c)| c.client_ip);
+
+    append_admin_audit(
+        &state,
+        Ecosystem::Npm,
+        "policy",
+        None,
+        "policy_reload",
+        DecisionOutcome::Allow,
+        Vec::new(),
+        format!("Reloaded firewall policy (generation={generation})"),
+        Some(actor),
+        client_ip,
+        None,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "status": "reloaded",
+        "generation": generation,
+    })))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn append_admin_audit(
     state: &ServerState,
@@ -323,14 +441,10 @@ async fn append_admin_audit(
     rule_ids: Vec<String>,
     reason: String,
     actor: Option<String>,
+    client_ip: Option<String>,
     waiver_id: Option<String>,
 ) {
-    let prev_hash = state
-        .metadata
-        .last_audit_hash()
-        .await
-        .unwrap_or_else(|_| AuditEvent::GENESIS_HASH.to_string());
-    let mut event = AuditEvent {
+    let event = AuditEvent {
         seq: 0,
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: Utc::now(),
@@ -342,14 +456,13 @@ async fn append_admin_audit(
         rule_ids,
         reason,
         actor,
-        client_ip: None,
+        client_ip,
         waiver_id,
         digest: None,
-        prev_hash,
+        prev_hash: AuditEvent::GENESIS_HASH.to_string(),
         event_hash: String::new(),
     };
-    event.event_hash = event.compute_hash();
-    let _ = state.metadata.append_audit_event(&event).await;
+    let _ = state.metadata.append_chained_audit_event(event).await;
 }
 
 /// Verifies the tamper-evident SHA-256 hash chain over ordered audit events.

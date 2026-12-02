@@ -2,23 +2,26 @@
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use futures_util::{Stream, StreamExt};
-use http::header::{AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION};
+use http::header::{AUTHORIZATION, COOKIE, IF_NONE_MATCH, LOCATION, PROXY_AUTHORIZATION};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use md5::Md5;
 use pkgwall_core::{
-    BlobDigest, BlobStore, ByteRange, ByteStream, CacheStatus, CachedArtifact, FetchRequest,
-    FetchResponse, FetchResponseMeta, MetadataStore, PkgwallConfig, PkgwallError, ProxyEngine,
-    RawUpstreamResponse, Result, Telemetry,
+    BlobDigest, BlobStore, ByteRange, ByteStream, CacheStatus, CachedArtifact, Ecosystem,
+    FetchRequest, FetchResponse, FetchResponseMeta, MetadataStore, PkgwallConfig, PkgwallError,
+    ProxyEngine, RawUpstreamResponse, Result, StagedHashes, Telemetry,
 };
 use reqwest::{redirect::Policy, Client};
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use url::Url;
@@ -26,6 +29,10 @@ use uuid::Uuid;
 
 const CHANNEL_CAPACITY: usize = 8;
 const MAX_REDIRECTS: usize = 10;
+const HIT_FLUSH_THRESHOLD: usize = 128;
+const HIT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+type PendingHitsMap = DashMap<(Ecosystem, String), (u64, DateTime<Utc>)>;
 
 /// Bounded-memory streaming HTTP proxy with single-flight coalescing and air-gapped enforcement.
 pub struct StreamingProxy {
@@ -36,6 +43,9 @@ pub struct StreamingProxy {
     client: Client,
     in_flight: Arc<DashMap<String, Arc<Notify>>>,
     stream_semaphore: Arc<Semaphore>,
+    pending_hits: Arc<PendingHitsMap>,
+    last_hit_flush: Arc<std::sync::Mutex<Instant>>,
+    hit_flushing: Arc<AtomicBool>,
 }
 
 impl StreamingProxy {
@@ -63,7 +73,54 @@ impl StreamingProxy {
             client,
             in_flight: Arc::new(DashMap::new()),
             stream_semaphore: Arc::new(Semaphore::new(max_streams)),
+            pending_hits: Arc::new(DashMap::new()),
+            last_hit_flush: Arc::new(std::sync::Mutex::new(Instant::now())),
+            hit_flushing: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn record_hit_async(&self, ecosystem: Ecosystem, path: &str) {
+        let now = Utc::now();
+        self.pending_hits
+            .entry((ecosystem, path.to_string()))
+            .and_modify(|(count, ts)| {
+                *count = count.saturating_add(1);
+                *ts = now;
+            })
+            .or_insert((1, now));
+
+        let should_flush = self.pending_hits.len() >= HIT_FLUSH_THRESHOLD
+            || self
+                .last_hit_flush
+                .lock()
+                .map(|t| t.elapsed() >= HIT_FLUSH_INTERVAL)
+                .unwrap_or(false);
+
+        if should_flush
+            && self
+                .hit_flushing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let pending = Arc::clone(&self.pending_hits);
+            let metadata = Arc::clone(&self.metadata);
+            let last_flush = Arc::clone(&self.last_hit_flush);
+            let flushing = Arc::clone(&self.hit_flushing);
+            tokio::spawn(async move {
+                flush_pending_hits_inner(&pending, metadata.as_ref(), &last_flush).await;
+                flushing.store(false, Ordering::Release);
+            });
+        }
+    }
+
+    /// Flushes any buffered cache-hit counters to `MetadataStore`.
+    pub async fn flush_pending_hits(&self) {
+        flush_pending_hits_inner(
+            &self.pending_hits,
+            self.metadata.as_ref(),
+            &self.last_hit_flush,
+        )
+        .await;
     }
 
     fn chunk_size(&self) -> usize {
@@ -96,10 +153,7 @@ impl StreamingProxy {
             (200, Some(blob_meta.size), None)
         };
 
-        let _ = self
-            .metadata
-            .record_hit(artifact.ecosystem, &artifact.path)
-            .await;
+        self.record_hit_async(artifact.ecosystem, &artifact.path);
         self.telemetry
             .record_request(artifact.ecosystem, status_kind);
 
@@ -119,6 +173,20 @@ impl StreamingProxy {
             meta,
             body: self.wrap_stream_with_telemetry(stream),
         })
+    }
+
+    async fn wait_if_in_flight(&self, ecosystem: Ecosystem, cache_path: &str) {
+        let flight_key = format!("{}:{}", ecosystem.as_str(), cache_path);
+        if let Some(notify) = self
+            .in_flight
+            .get(&flight_key)
+            .map(|entry| Arc::clone(entry.value()))
+        {
+            let notified = notify.notified();
+            if self.in_flight.contains_key(&flight_key) {
+                notified.await;
+            }
+        }
     }
 
     async fn execute_with_redirects(
@@ -200,6 +268,7 @@ impl StreamingProxy {
         &self,
         req: &FetchRequest,
         flight_guard: FlightGuard,
+        existing_artifact: Option<&CachedArtifact>,
     ) -> Result<FetchResponse> {
         let permit = Arc::clone(&self.stream_semaphore)
             .acquire_owned()
@@ -210,12 +279,48 @@ impl StreamingProxy {
         // cached into CAS while any client Range is sliced on the fly.
         let mut upstream_headers = req.headers.clone();
         upstream_headers.remove(http::header::RANGE);
+        if let Some(existing) = existing_artifact {
+            if !upstream_headers.contains_key(IF_NONE_MATCH) {
+                if let Some(ref etag) = existing.etag {
+                    if let Ok(val) = HeaderValue::from_str(etag) {
+                        upstream_headers.insert(IF_NONE_MATCH, val);
+                    }
+                }
+            }
+        }
 
         let resp = self
             .execute_with_redirects(Method::GET, &req.upstream_url, upstream_headers)
             .await?;
 
         let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED {
+            if let Some(existing) = existing_artifact {
+                let mut refreshed = existing.clone();
+                let now = Utc::now();
+                refreshed.fetched_at = now;
+                refreshed.last_accessed_at = now;
+                if !req.is_immutable_blob {
+                    refreshed.expires_at = req
+                        .metadata_ttl_secs
+                        .map(|secs| now + ChronoDuration::seconds(secs as i64));
+                }
+                if let Some(new_etag) = resp
+                    .headers()
+                    .get(http::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    refreshed.etag = Some(new_etag.to_string());
+                }
+                let _ = self.metadata.upsert_artifact(&refreshed).await;
+                drop(permit);
+                drop(flight_guard);
+                return self
+                    .serve_cached(&refreshed, req.range, CacheStatus::Hit)
+                    .await;
+            }
+        }
+
         if !status.is_success() {
             self.telemetry.record_upstream_error();
             let code = status.as_u16();
@@ -291,12 +396,13 @@ impl StreamingProxy {
         tokio::spawn(async move {
             let _permit = permit;
             let _flight = flight_guard;
+            let mut tx_opt = Some(tx);
 
             let pump_res = pump_upstream_to_cache_and_client(
                 resp,
                 tmp_file,
                 &tmp_path,
-                &tx,
+                &mut tx_opt,
                 chunk_cap,
                 &req_owned,
                 &content_type_clone,
@@ -309,7 +415,11 @@ impl StreamingProxy {
 
             if let Err(err) = pump_res {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
-                let _ = tx.send(Err(err)).await;
+                if let Some(tx) = tx_opt {
+                    let _ = tx.send(Err(err)).await;
+                } else {
+                    tracing::warn!(error = %err, "post-stream CAS commit failed");
+                }
             }
         });
 
@@ -336,12 +446,37 @@ impl StreamingProxy {
     }
 }
 
+async fn flush_pending_hits_inner(
+    pending: &DashMap<(Ecosystem, String), (u64, DateTime<Utc>)>,
+    metadata: &dyn MetadataStore,
+    last_flush: &std::sync::Mutex<Instant>,
+) {
+    let keys: Vec<(Ecosystem, String)> = pending.iter().map(|e| e.key().clone()).collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut batch = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(((eco, path), (count, ts))) = pending.remove(&key) {
+            if count > 0 {
+                batch.push((eco, path, count, ts));
+            }
+        }
+    }
+    if !batch.is_empty() {
+        let _ = metadata.record_hits_batch(&batch).await;
+    }
+    if let Ok(mut guard) = last_flush.lock() {
+        *guard = Instant::now();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pump_upstream_to_cache_and_client(
     resp: reqwest::Response,
     mut tmp_file: tokio::fs::File,
     tmp_path: &Path,
-    tx: &mpsc::Sender<Result<Bytes>>,
+    tx_opt: &mut Option<mpsc::Sender<Result<Bytes>>>,
     chunk_cap: usize,
     req: &FetchRequest,
     content_type: &str,
@@ -351,7 +486,10 @@ async fn pump_upstream_to_cache_and_client(
     telemetry: Arc<Telemetry>,
 ) -> Result<()> {
     let mut byte_stream = resp.bytes_stream();
-    let mut hasher = Sha256::new();
+    let mut h_sha256 = Sha256::new();
+    let mut h_sha1 = Sha1::new();
+    let mut h_md5 = Md5::new();
+    let mut h_sha512 = Sha512::new();
     let mut total_written: u64 = 0;
 
     while let Some(item) = byte_stream.next().await {
@@ -370,7 +508,10 @@ async fn pump_upstream_to_cache_and_client(
             let chunk_start = total_written;
             let chunk_end_excl = total_written + sub_len;
 
-            hasher.update(&sub);
+            h_sha256.update(&sub);
+            h_sha1.update(&sub);
+            h_md5.update(&sub);
+            h_sha512.update(&sub);
             tmp_file.write_all(&sub).await.map_err(|e| {
                 PkgwallError::Storage(format!(
                     "failed writing proxy tee file {}: {e}",
@@ -400,11 +541,15 @@ async fn pump_upstream_to_cache_and_client(
             };
 
             if let Some(slice) = out_slice {
-                if !slice.is_empty() && tx.send(Ok(slice)).await.is_err() {
-                    // Downstream client disconnected; abort caching partial blob cleanly.
-                    return Err(PkgwallError::UpstreamUnavailable(
-                        "client disconnected before upstream EOF".to_string(),
-                    ));
+                if !slice.is_empty() {
+                    if let Some(tx) = tx_opt.as_ref() {
+                        if tx.send(Ok(slice)).await.is_err() {
+                            // Downstream client disconnected; abort caching partial blob cleanly.
+                            return Err(PkgwallError::UpstreamUnavailable(
+                                "client disconnected before upstream EOF".to_string(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -418,9 +563,7 @@ async fn pump_upstream_to_cache_and_client(
     })?;
     drop(tmp_file);
 
-    // If client requested a Range whose start >= total_written, fail with RangeNotSatisfiable
-    // (or still commit the full blob? Committing the valid full blob first is safe if expected_digest matches!).
-    let actual_digest = BlobDigest::from_hex(&encode_hex(&hasher.finalize()))?;
+    let actual_digest = BlobDigest::from_hex(&hex::encode(h_sha256.finalize()))?;
     if let Some(ref expected) = req.expected_digest {
         if &actual_digest != expected {
             return Err(PkgwallError::DigestMismatch {
@@ -430,8 +573,27 @@ async fn pump_upstream_to_cache_and_client(
         }
     }
 
+    if let Some(range) = req.range {
+        if total_written == 0 || range.start >= total_written {
+            return Err(PkgwallError::RangeNotSatisfiable {
+                size: total_written,
+            });
+        }
+    }
+
+    // Signal clean EOF to downstream client before committing to CAS (especially S3/GCS uploads).
+    let _ = tx_opt.take();
+
+    let staged_hashes = StagedHashes {
+        digest: actual_digest,
+        size: total_written,
+        sha1: hex::encode(h_sha1.finalize()),
+        md5: hex::encode(h_md5.finalize()),
+        sha512: hex::encode(h_sha512.finalize()),
+    };
+
     let blob_meta = storage
-        .commit_temp_file(tmp_path, req.expected_digest.as_ref())
+        .commit_staged_file(tmp_path, staged_hashes, req.expected_digest.as_ref())
         .await?;
 
     let now = Utc::now();
@@ -463,24 +625,7 @@ async fn pump_upstream_to_cache_and_client(
     };
     metadata.upsert_artifact(&artifact).await?;
 
-    if let Some(range) = req.range {
-        if total_written == 0 || range.start >= total_written {
-            return Err(PkgwallError::RangeNotSatisfiable {
-                size: total_written,
-            });
-        }
-    }
-
     Ok(())
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn is_redirect_status(status: StatusCode) -> bool {
@@ -582,32 +727,87 @@ impl ProxyEngine for StreamingProxy {
                     });
                 }
 
-                // Attempt upstream refresh under single-flight; fall back to stale on error.
+                // Attempt upstream refresh under single-flight; concurrent followers within SWR
+                // get immediate stale response instead of clobbering the flight entry.
                 let flight_key = format!("{}:{}", req.ecosystem.as_str(), req.cache_path);
-                let notify = Arc::new(Notify::new());
-                self.in_flight
-                    .insert(flight_key.clone(), Arc::clone(&notify));
-                let guard = FlightGuard {
-                    key: flight_key,
-                    in_flight: Arc::clone(&self.in_flight),
-                    notify,
-                };
-
-                match self.fetch_upstream_and_tee(&req, guard).await {
-                    Ok(resp) => return Ok(resp),
-                    Err(err) => {
-                        if req.allow_stale_on_error && can_serve_stale {
-                            tracing::warn!(
-                                ecosystem = %req.ecosystem,
-                                path = %req.cache_path,
-                                error = %err,
-                                "upstream refresh failed; serving stale cached artifact"
-                            );
+                match self.in_flight.entry(flight_key.clone()) {
+                    dashmap::mapref::entry::Entry::Occupied(occ) => {
+                        if can_serve_stale {
                             return self
                                 .serve_cached(&artifact, req.range, CacheStatus::Stale)
                                 .await;
                         }
-                        return Err(err);
+                        let notify = Arc::clone(occ.get());
+                        drop(occ);
+                        notify.notified().await;
+                        if let Some(refreshed) = self
+                            .metadata
+                            .get_artifact(req.ecosystem, &req.cache_path)
+                            .await?
+                        {
+                            if self.storage.exists(&refreshed.digest).await? {
+                                return self
+                                    .serve_cached(&refreshed, req.range, CacheStatus::Hit)
+                                    .await;
+                            }
+                        }
+                        let notify = Arc::new(Notify::new());
+                        self.in_flight
+                            .insert(flight_key.clone(), Arc::clone(&notify));
+                        let guard = FlightGuard {
+                            key: flight_key,
+                            in_flight: Arc::clone(&self.in_flight),
+                            notify,
+                        };
+                        return match self
+                            .fetch_upstream_and_tee(&req, guard, Some(&artifact))
+                            .await
+                        {
+                            Ok(resp) => Ok(resp),
+                            Err(err) => {
+                                if req.allow_stale_on_error && can_serve_stale {
+                                    tracing::warn!(
+                                        ecosystem = %req.ecosystem,
+                                        path = %req.cache_path,
+                                        error = %err,
+                                        "upstream refresh failed; serving stale cached artifact"
+                                    );
+                                    return self
+                                        .serve_cached(&artifact, req.range, CacheStatus::Stale)
+                                        .await;
+                                }
+                                Err(err)
+                            }
+                        };
+                    }
+                    dashmap::mapref::entry::Entry::Vacant(vac) => {
+                        let notify = Arc::new(Notify::new());
+                        vac.insert(Arc::clone(&notify));
+                        let guard = FlightGuard {
+                            key: flight_key,
+                            in_flight: Arc::clone(&self.in_flight),
+                            notify,
+                        };
+                        match self
+                            .fetch_upstream_and_tee(&req, guard, Some(&artifact))
+                            .await
+                        {
+                            Ok(resp) => return Ok(resp),
+                            Err(err) => {
+                                if req.allow_stale_on_error && can_serve_stale {
+                                    tracing::warn!(
+                                        ecosystem = %req.ecosystem,
+                                        path = %req.cache_path,
+                                        error = %err,
+                                        "upstream refresh failed; serving stale cached artifact"
+                                    );
+                                    return self
+                                        .serve_cached(&artifact, req.range, CacheStatus::Stale)
+                                        .await;
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
                 }
             }
@@ -652,7 +852,7 @@ impl ProxyEngine for StreamingProxy {
                         in_flight: Arc::clone(&self.in_flight),
                         notify,
                     };
-                    return self.fetch_upstream_and_tee(&req, guard).await;
+                    return self.fetch_upstream_and_tee(&req, guard, None).await;
                 }
             }
         }
@@ -663,6 +863,8 @@ impl ProxyEngine for StreamingProxy {
         req: FetchRequest,
         max_bytes: usize,
     ) -> Result<(FetchResponseMeta, Bytes)> {
+        let ecosystem = req.ecosystem;
+        let cache_path = req.cache_path.clone();
         let mut resp = self.fetch_stream(req).await?;
         if let Some(len) = resp.meta.content_length {
             if len > max_bytes as u64 {
@@ -683,10 +885,12 @@ impl ProxyEngine for StreamingProxy {
             buf.extend_from_slice(&chunk);
         }
 
+        self.wait_if_in_flight(ecosystem, &cache_path).await;
         Ok((resp.meta, buf.freeze()))
     }
 
     async fn head(&self, req: FetchRequest) -> Result<FetchResponseMeta> {
+        self.wait_if_in_flight(req.ecosystem, &req.cache_path).await;
         let now = Utc::now();
 
         if let Some(artifact) = self
@@ -1315,5 +1519,103 @@ mod tests {
         assert_eq!(cached_meta.cache_status, CacheStatus::Hit);
         assert_eq!(cached_meta.content_length, Some(payload.len() as u64));
         assert_eq!(upstream.hits.load(Ordering::SeqCst), hits_before);
+    }
+
+    #[tokio::test]
+    async fn conditional_if_none_match_304_revalidates_cached_artifact() {
+        let dir = tempdir().unwrap();
+        let payload = b"cached-manifest-v1".to_vec();
+        let digest = BlobDigest::from_bytes(&payload);
+        let (proxy, storage, metadata, _) = make_proxy(dir.path(), false);
+
+        storage
+            .put_stream(
+                Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(
+                    payload.clone(),
+                ))])),
+                Some(&digest),
+            )
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        metadata
+            .upsert_artifact(&CachedArtifact {
+                id: "reval-1".into(),
+                ecosystem: Ecosystem::Npm,
+                package_name: "lodash".into(),
+                version: None,
+                path: "lodash".into(),
+                digest,
+                size: payload.len() as u64,
+                content_type: "application/json".into(),
+                etag: Some("\"etag-v1\"".into()),
+                upstream_url: None,
+                published_at: None,
+                license: None,
+                fetched_at: now - ChronoDuration::hours(2),
+                expires_at: Some(now - ChronoDuration::minutes(10)),
+                last_accessed_at: now - ChronoDuration::hours(2),
+                hit_count: 1,
+                extra_json: None,
+            })
+            .await
+            .unwrap();
+
+        let seen_if_none_match = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_clone = Arc::clone(&seen_if_none_match);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/lodash",
+            get(move |headers: axum::http::HeaderMap| {
+                let seen = seen_clone.clone();
+                async move {
+                    if let Some(inm) = headers
+                        .get(axum::http::header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        *seen.lock().unwrap() = Some(inm.to_string());
+                        return (
+                            axum::http::StatusCode::NOT_MODIFIED,
+                            [(axum::http::header::ETAG, "\"etag-v1\"")],
+                            Bytes::new(),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::ETAG, "\"etag-v1\"")],
+                        Bytes::from_static(b"unexpected-200"),
+                    )
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut req = FetchRequest::new(
+            Ecosystem::Npm,
+            "lodash",
+            format!("http://{addr}/lodash"),
+            "lodash",
+        );
+        req.metadata_ttl_secs = Some(300);
+        let (meta, bytes) = proxy.fetch_bytes(req, 1024 * 1024).await.unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_slice());
+        assert_eq!(meta.etag.as_deref(), Some("\"etag-v1\""));
+        assert_eq!(
+            seen_if_none_match.lock().unwrap().as_deref(),
+            Some("\"etag-v1\"")
+        );
+
+        proxy.flush_pending_hits().await;
+        let updated = metadata
+            .get_artifact(Ecosystem::Npm, "lodash")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(updated.expires_at.unwrap() > now);
+        assert_eq!(updated.hit_count, 2);
     }
 }

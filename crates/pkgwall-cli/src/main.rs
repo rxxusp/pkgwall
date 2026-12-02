@@ -1,4 +1,5 @@
 mod migrate;
+mod scan;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -132,6 +133,8 @@ struct InitArgs {
 enum PolicyCommands {
     /// Evaluate a package against policy rules and advisory feeds
     Check(PolicyCheckArgs),
+    /// Scan a lockfile, manifest, SBOM, or workspace directory against firewall policy
+    Scan(scan::PolicyScanArgs),
 }
 
 #[derive(Args)]
@@ -307,6 +310,7 @@ async fn main() -> Result<()> {
         Commands::Init(args) => cmd_init(args),
         Commands::Policy { command } => match command {
             PolicyCommands::Check(args) => cmd_policy_check(args).await,
+            PolicyCommands::Scan(args) => scan::cmd_policy_scan(args).await,
         },
         Commands::Feed { command } => match command {
             FeedCommands::Sync(args) => cmd_feed_sync(args).await,
@@ -400,13 +404,78 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         config.server.airgapped,
     );
 
-    let state = ServerState::new(
+    let eviction_handle = match config.storage {
+        pkgwall_core::StorageConfig::Local {
+            max_size_bytes: Some(max_bytes),
+            ..
+        } if max_bytes > 0 => Some(pkgwall_storage::spawn_background_eviction(
+            storage.clone(),
+            metadata.clone(),
+            max_bytes,
+            std::time::Duration::from_secs(60),
+        )),
+        _ => None,
+    };
+
+    #[cfg(unix)]
+    let sighup_handle = {
+        let cfg_path = args.config.clone();
+        let policy_override = args.policy.clone();
+        let fw = firewall.clone();
+        let md = metadata.clone();
+        Some(tokio::spawn(async move {
+            let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            else {
+                return;
+            };
+            while sig.recv().await.is_some() {
+                let new_policy_res: anyhow::Result<PolicyConfig> = match &policy_override {
+                    Some(p) => std::fs::read_to_string(p)
+                        .with_context(|| format!("failed reading policy {}", p.display()))
+                        .and_then(|raw| toml::from_str(&raw).map_err(Into::into)),
+                    None => PkgwallConfig::from_file(&cfg_path)
+                        .map(|c| c.policy)
+                        .map_err(|e| anyhow::anyhow!("{e}")),
+                };
+                match new_policy_res {
+                    Ok(policy) => {
+                        if let Err(e) = fw.reload_policy(policy) {
+                            tracing::error!(error = %e, "SIGHUP policy reload failed");
+                        } else {
+                            let gen = fw.policy_generation();
+                            info!(generation = gen, "reloaded firewall policy via SIGHUP");
+                            let _ = append_cli_audit_event(
+                                md.as_ref(),
+                                Ecosystem::Npm,
+                                "policy",
+                                None,
+                                "policy_reload",
+                                DecisionOutcome::Allow,
+                                Vec::new(),
+                                format!("Reloaded firewall policy via SIGHUP (generation={gen})"),
+                                "sighup".to_string(),
+                                None,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed reading updated policy on SIGHUP");
+                    }
+                }
+            }
+        }))
+    };
+
+    let state = ServerState::with_config_path(
         config.clone(),
         storage,
         metadata,
         proxy,
         firewall,
         telemetry,
+        Some(args.config.clone()),
     );
 
     info!(
@@ -420,6 +489,13 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if let Some(handle) = feed_handle {
+        handle.abort();
+    }
+    if let Some(handle) = eviction_handle {
+        handle.abort();
+    }
+    #[cfg(unix)]
+    if let Some(handle) = sighup_handle {
         handle.abort();
     }
 
@@ -560,6 +636,17 @@ metadata_ttl_secs = {metadata_ttl}
 
 [upstreams.maven]
 url = "{maven_url}"
+metadata_ttl_secs = {metadata_ttl}
+
+[upstreams.go]
+url = "https://proxy.golang.org"
+sumdb_url = "https://sum.golang.org"
+metadata_ttl_secs = {metadata_ttl}
+
+[upstreams.nuget]
+url = "https://api.nuget.org/v3/index.json"
+flatcontainer_url = "https://api.nuget.org/v3-flatcontainer"
+registration_url = "https://api.nuget.org/v3/registration5-gz-semver2"
 metadata_ttl_secs = {metadata_ttl}
 
 [auth]
@@ -1015,11 +1102,7 @@ async fn append_cli_audit_event(
     actor: String,
     waiver_id: Option<String>,
 ) -> Result<()> {
-    let prev_hash = metadata
-        .last_audit_hash()
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut event = AuditEvent {
+    let event = AuditEvent {
         seq: 0,
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: Utc::now(),
@@ -1034,12 +1117,11 @@ async fn append_cli_audit_event(
         client_ip: None,
         waiver_id,
         digest: None,
-        prev_hash,
+        prev_hash: AuditEvent::GENESIS_HASH.to_string(),
         event_hash: String::new(),
     };
-    event.event_hash = event.compute_hash();
     metadata
-        .append_audit_event(&event)
+        .append_chained_audit_event(event)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())

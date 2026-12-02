@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, warn};
 
 const CHUNK_SIZE: usize = 64 * 1024;
 const CHANNEL_CAPACITY: usize = 8;
@@ -454,4 +457,47 @@ pub async fn enforce_size_limit(
     }
 
     Ok(freed)
+}
+
+/// Spawns a periodic background LRU eviction task whenever `max_bytes` is configured.
+pub fn spawn_background_eviction(
+    storage: Arc<dyn BlobStore>,
+    metadata: Arc<dyn MetadataStore>,
+    max_bytes: u64,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let low_watermark = if max_bytes >= 1024 {
+        (max_bytes * 9) / 10
+    } else {
+        max_bytes
+    };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match storage.total_bytes().await {
+                Ok(current) if current > max_bytes => {
+                    match enforce_size_limit(storage.as_ref(), metadata.as_ref(), low_watermark)
+                        .await
+                    {
+                        Ok(freed) if freed > 0 => {
+                            debug!(
+                                freed_bytes = freed,
+                                max_bytes, low_watermark, "LRU storage eviction completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            warn!(error = %e, "LRU storage eviction failed");
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(error = %e, "failed checking storage usage for LRU eviction");
+                }
+            }
+        }
+    })
 }

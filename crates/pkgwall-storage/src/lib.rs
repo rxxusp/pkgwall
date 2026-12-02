@@ -5,8 +5,10 @@ mod mirror;
 mod object;
 
 pub use local::LocalBlobStore;
-pub use mirror::{enforce_size_limit, export_mirror_bundle, import_mirror_bundle};
-pub use object::{sign_sigv4, ObjectBlobStore};
+pub use mirror::{
+    enforce_size_limit, export_mirror_bundle, import_mirror_bundle, spawn_background_eviction,
+};
+pub use object::{sign_sigv4, sign_sigv4_with_session_token, ObjectBlobStore};
 
 use pkgwall_core::{BlobStore, Result, StorageConfig};
 use serde::{Deserialize, Serialize};
@@ -34,15 +36,17 @@ pub async fn build_blob_store(config: &StorageConfig) -> Result<Arc<dyn BlobStor
             prefix,
             access_key_id,
             secret_access_key,
+            session_token,
             path_style,
             temp_dir,
-        } => Ok(Arc::new(ObjectBlobStore::new_s3(
+        } => Ok(Arc::new(ObjectBlobStore::new_s3_with_session_token(
             bucket.clone(),
             endpoint.clone(),
             region.clone(),
             prefix.clone(),
             access_key_id.clone(),
             secret_access_key.clone(),
+            session_token.clone(),
             *path_style,
             temp_dir.clone(),
         )?)),
@@ -809,5 +813,92 @@ mod tests {
         };
         let store = build_blob_store(&cfg).await.unwrap();
         assert_eq!(store.total_bytes().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn commit_staged_file_s3_session_token_and_background_eviction() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(LocalBlobStore::open(dir.path(), Some(128)).unwrap());
+        let payload = vec![0x42u8; 256];
+        let tmp_file = store.temp_dir().join("staged-test.part");
+        tokio::fs::create_dir_all(store.temp_dir()).await.unwrap();
+        tokio::fs::write(&tmp_file, &payload).await.unwrap();
+
+        let digest = BlobDigest::from_bytes(&payload);
+        let hashes = pkgwall_core::StagedHashes {
+            digest: digest.clone(),
+            sha1: format!("{:x}", Sha1::digest(&payload)),
+            md5: format!("{:x}", Md5::digest(&payload)),
+            sha512: format!("{:x}", Sha512::digest(&payload)),
+            size: payload.len() as u64,
+        };
+        let meta = store
+            .commit_staged_file(&tmp_file, hashes, Some(&digest))
+            .await
+            .unwrap();
+        assert_eq!(meta.size, 256);
+        assert_eq!(store.total_bytes().await.unwrap(), 256);
+
+        // S3 SigV4 signing includes x-amz-security-token when session_token is provided
+        let mut s3_headers = HeaderMap::new();
+        let s3_url = url::Url::parse("https://s3.us-east-1.amazonaws.com/bucket/key").unwrap();
+        sign_sigv4_with_session_token(
+            &reqwest::Method::GET,
+            &s3_url,
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "secret-key",
+            Some("AQoDYXdzEJr///example-sts-token"),
+            &mut s3_headers,
+        )
+        .unwrap();
+        assert_eq!(
+            s3_headers
+                .get("x-amz-security-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("AQoDYXdzEJr///example-sts-token")
+        );
+        let auth_hdr = s3_headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(auth_hdr.contains("x-amz-security-token"));
+
+        // Background eviction shrinks store below max_bytes = 128
+        let meta_store = Arc::new(InMemMeta::default());
+        let now = Utc::now();
+        meta_store
+            .upsert_artifact(&CachedArtifact {
+                id: "evict-1".into(),
+                ecosystem: Ecosystem::Npm,
+                package_name: "big-pkg".into(),
+                version: Some("1.0.0".into()),
+                path: "big-pkg/-/big-pkg-1.0.0.tgz".into(),
+                digest: digest.clone(),
+                size: 256,
+                content_type: "application/gzip".into(),
+                etag: None,
+                upstream_url: None,
+                published_at: None,
+                license: None,
+                fetched_at: now,
+                expires_at: None,
+                last_accessed_at: now,
+                hit_count: 1,
+                extra_json: None,
+            })
+            .await
+            .unwrap();
+
+        let handle = spawn_background_eviction(
+            store.clone(),
+            meta_store,
+            128,
+            std::time::Duration::from_millis(20),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        handle.abort();
+        assert_eq!(store.total_bytes().await.unwrap(), 0);
+        assert!(!store.exists(&digest).await.unwrap());
     }
 }

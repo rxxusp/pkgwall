@@ -9,8 +9,9 @@ use chrono::Utc;
 use clap::Args;
 use futures_util::TryStreamExt;
 use pkgwall_core::{
-    BlobStore, ByteStream, CachedArtifact, CargoUpstreamConfig, Ecosystem, MetadataStore,
-    OciUpstreamConfig, PkgwallConfig, PkgwallError, UpstreamEndpointConfig,
+    BlobStore, ByteStream, CachedArtifact, CargoUpstreamConfig, Ecosystem, GoUpstreamConfig,
+    MetadataStore, NugetUpstreamConfig, OciUpstreamConfig, PkgwallConfig, PkgwallError,
+    UpstreamEndpointConfig,
 };
 use pkgwall_meta::build_metadata_store;
 use pkgwall_storage::build_blob_store;
@@ -304,6 +305,8 @@ fn map_package_type(raw: &str) -> Option<Ecosystem> {
         "pypi" => Some(Ecosystem::Pypi),
         "cargo" => Some(Ecosystem::Cargo),
         "maven" | "maven2" | "gradle" => Some(Ecosystem::Maven),
+        "go" | "golang" => Some(Ecosystem::Go),
+        "nuget" => Some(Ecosystem::Nuget),
         _ => None,
     }
 }
@@ -338,6 +341,8 @@ async fn discover_artifactory_repos(
                     Ecosystem::Cargo => format!("{base_url}/api/cargo/{}", entry.key),
                     Ecosystem::Oci => format!("{base_url}/api/docker/{}", entry.key),
                     Ecosystem::Maven => format!("{base_url}/{}", entry.key),
+                    Ecosystem::Go => format!("{base_url}/api/go/{}", entry.key),
+                    Ecosystem::Nuget => format!("{base_url}/api/nuget/v3/{}", entry.key),
                 }
             };
             repos.push(DiscoveredRepo {
@@ -450,6 +455,28 @@ fn build_migrated_config(
     }
     if let Some(r) = pick(Ecosystem::Maven) {
         cfg.upstreams.maven = make_endpoint(r.url.clone());
+    }
+    if let Some(r) = pick(Ecosystem::Go) {
+        cfg.upstreams.go = GoUpstreamConfig {
+            url: r.url.clone(),
+            auth_token: args.token.clone(),
+            ..GoUpstreamConfig::default()
+        };
+    }
+    if let Some(r) = pick(Ecosystem::Nuget) {
+        let base = r.url.trim_end_matches('/');
+        let index_url = if base.ends_with("/index.json") {
+            base.to_string()
+        } else {
+            format!("{base}/index.json")
+        };
+        cfg.upstreams.nuget = NugetUpstreamConfig {
+            url: index_url,
+            auth_token: args.token.clone(),
+            username: args.username.clone(),
+            password: args.password.clone(),
+            ..NugetUpstreamConfig::default()
+        };
     }
 
     cfg

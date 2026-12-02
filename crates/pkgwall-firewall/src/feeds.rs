@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use futures_util::StreamExt;
 use pkgwall_core::{
     AdvisoryRecord, Ecosystem, FeedKind, MetadataStore, PkgwallError, PolicyConfig, Result,
     Severity,
@@ -11,13 +12,15 @@ use pkgwall_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tar::{Archive, Builder, Header};
 use tracing::{info, warn};
 use zip::ZipArchive;
+
+const FEED_UPSERT_BATCH_SIZE: usize = 500;
 
 /// Summary returned by [`sync_feeds`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -617,20 +620,72 @@ async fn fetch_and_ingest_osv_zip(
             message: format!("GET {url} returned HTTP {status}"),
         });
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| PkgwallError::UpstreamUnavailable(format!("reading zip from {url}: {e}")))?;
+
+    // Stream ZIP payload to a temporary file instead of buffering the entire archive in RAM.
+    let mut tmp = tempfile::NamedTempFile::new().map_err(|e| {
+        PkgwallError::Storage(format!("failed creating temp file for OSV zip: {e}"))
+    })?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            PkgwallError::UpstreamUnavailable(format!("reading zip stream from {url}: {e}"))
+        })?;
+        tmp.write_all(&chunk)
+            .map_err(|e| PkgwallError::Storage(format!("writing temp OSV zip file failed: {e}")))?;
+    }
+    tmp.flush()
+        .map_err(|e| PkgwallError::Storage(format!("flushing temp OSV zip failed: {e}")))?;
+    let mut file = tmp.into_file();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| PkgwallError::Storage(format!("seeking temp OSV zip failed: {e}")))?;
 
     let src = source_name.to_string();
-    let records = tokio::task::spawn_blocking(move || extract_osv_zip_bytes(&bytes, &src))
+    let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<Vec<AdvisoryRecord>>(4);
+    let reader_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| PkgwallError::Metadata(format!("invalid OSV zip archive: {e}")))?;
+        let total_entries = archive.len();
+        let mut batch: Vec<AdvisoryRecord> = Vec::with_capacity(FEED_UPSERT_BATCH_SIZE);
+
+        for i in 0..total_entries {
+            let mut entry = archive.by_index(i).map_err(|e| {
+                PkgwallError::Metadata(format!("failed reading zip entry {i}: {e}"))
+            })?;
+            let entry_name = entry
+                .name()
+                .map_err(|e| PkgwallError::Metadata(format!("invalid zip entry name {i}: {e}")))?
+                .into_owned();
+            if entry.is_dir() || !entry_name.ends_with(".json") {
+                continue;
+            }
+            let mut buf = Vec::with_capacity((entry.size() as usize).min(1024 * 1024));
+            entry.read_to_end(&mut buf).map_err(|e| {
+                PkgwallError::Metadata(format!("failed reading zip entry {entry_name}: {e}"))
+            })?;
+            batch.extend(parse_osv_payload(&buf, &src)?);
+            if batch.len() >= FEED_UPSERT_BATCH_SIZE {
+                let to_send =
+                    std::mem::replace(&mut batch, Vec::with_capacity(FEED_UPSERT_BATCH_SIZE));
+                if batch_tx.blocking_send(to_send).is_err() {
+                    break;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = batch_tx.blocking_send(batch);
+        }
+        Ok(())
+    });
+
+    let mut total_ingested: usize = 0;
+    while let Some(batch) = batch_rx.recv().await {
+        total_ingested += metadata.upsert_advisories(&batch).await?;
+    }
+    reader_task
         .await
         .map_err(|e| PkgwallError::Internal(format!("zip extraction task panicked: {e}")))??;
 
-    if records.is_empty() {
-        return Ok(0);
-    }
-    metadata.upsert_advisories(&records).await
+    Ok(total_ingested)
 }
 
 fn extract_osv_zip_bytes(bytes: &[u8], source_name: &str) -> Result<Vec<AdvisoryRecord>> {

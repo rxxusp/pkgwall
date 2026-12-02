@@ -3,13 +3,14 @@ use crate::policy::PolicyConfig;
 use crate::types::{
     AdvisoryRecord, AuditEvent, AuditQuery, BlobDigest, BlobMeta, ByteRange, ByteStream,
     CacheStats, CacheStatus, CachedArtifact, Ecosystem, FirewallDecision, PackageEvaluationInput,
-    WaiverRecord,
+    StagedHashes, WaiverRecord,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http::{HeaderMap, Method};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Content-addressable, SHA-256 verified streaming blob store.
 #[async_trait]
@@ -41,6 +42,17 @@ pub trait BlobStore: Send + Sync {
         expected_digest: Option<&BlobDigest>,
     ) -> Result<BlobMeta>;
 
+    /// Commits a pre-staged temporary file using precomputed hashes from the streaming tee pass,
+    /// avoiding a redundant full-file disk read & re-hash.
+    async fn commit_staged_file(
+        &self,
+        temp_path: &Path,
+        _hashes: StagedHashes,
+        expected_digest: Option<&BlobDigest>,
+    ) -> Result<BlobMeta> {
+        self.commit_temp_file(temp_path, expected_digest).await
+    }
+
     async fn delete(&self, digest: &BlobDigest) -> Result<bool>;
 
     async fn list_digests(&self) -> Result<Vec<BlobMeta>>;
@@ -64,6 +76,19 @@ pub trait MetadataStore: Send + Sync {
     async fn upsert_artifact(&self, artifact: &CachedArtifact) -> Result<()>;
 
     async fn record_hit(&self, ecosystem: Ecosystem, path: &str) -> Result<()>;
+
+    /// Applies batched hit count increments and `last_accessed_at` updates.
+    async fn record_hits_batch(
+        &self,
+        hits: &[(Ecosystem, String, u64, DateTime<Utc>)],
+    ) -> Result<()> {
+        for (eco, path, count, _) in hits {
+            for _ in 0..*count {
+                self.record_hit(*eco, path).await?;
+            }
+        }
+        Ok(())
+    }
 
     async fn delete_artifact(&self, ecosystem: Ecosystem, path: &str) -> Result<bool>;
 
@@ -105,11 +130,40 @@ pub trait MetadataStore: Send + Sync {
     // --- Tamper-evident audit log ---
     async fn append_audit_event(&self, event: &AuditEvent) -> Result<i64>;
 
+    /// Atomically links `prev_hash`, computes `event_hash`, and inserts the audit event inside
+    /// a serialized storage transaction so concurrent writers cannot fork the hash chain.
+    async fn append_chained_audit_event(&self, mut event: AuditEvent) -> Result<AuditEvent> {
+        let prev = self.last_audit_hash().await?;
+        event.prev_hash = if prev.trim().is_empty() {
+            AuditEvent::GENESIS_HASH.to_string()
+        } else {
+            prev
+        };
+        event.event_hash = event.compute_hash();
+        let seq = self.append_audit_event(&event).await?;
+        event.seq = seq;
+        Ok(event)
+    }
+
     async fn last_audit_hash(&self) -> Result<String>;
 
     async fn query_audit_events(&self, query: &AuditQuery) -> Result<Vec<AuditEvent>>;
 
     async fn all_audit_events_ordered(&self) -> Result<Vec<AuditEvent>>;
+
+    /// Returns a page of audit events with `seq > after_seq` ordered ascending for O(1)-RAM verification.
+    async fn list_audit_events_after_seq(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let all = self.all_audit_events_ordered().await?;
+        Ok(all
+            .into_iter()
+            .filter(|e| e.seq > after_seq)
+            .take(limit)
+            .collect())
+    }
 
     // --- Stats & readiness ---
     async fn stats(&self) -> Result<CacheStats>;
@@ -122,13 +176,36 @@ pub trait MetadataStore: Send + Sync {
 pub trait FirewallEvaluator: Send + Sync {
     async fn evaluate(&self, input: &PackageEvaluationInput) -> Result<FirewallDecision>;
 
+    /// Evaluates a batch of package inputs (typically multiple versions of the same package),
+    /// allowing implementations to deduplicate advisory and waiver queries.
+    async fn evaluate_batch(
+        &self,
+        inputs: &[PackageEvaluationInput],
+    ) -> Result<Vec<FirewallDecision>> {
+        let mut out = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            out.push(self.evaluate(input).await?);
+        }
+        Ok(out)
+    }
+
     async fn record_decision(
         &self,
         input: &PackageEvaluationInput,
         decision: &FirewallDecision,
     ) -> Result<AuditEvent>;
 
-    fn policy(&self) -> &PolicyConfig;
+    fn policy(&self) -> Arc<PolicyConfig>;
+
+    /// Monotonic counter incremented whenever policy is hot-reloaded.
+    fn policy_generation(&self) -> u64 {
+        0
+    }
+
+    /// Atomically replaces the active policy configuration.
+    fn reload_policy(&self, _new_policy: PolicyConfig) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Request specification for the streaming proxy engine.

@@ -267,7 +267,7 @@ fn render_ecosystem_table(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let table = Table::new(table_rows, widths).header(header).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Ecosystems (OCI / npm / PyPI / Cargo / Maven)"),
+            .title("Ecosystems (OCI / npm / PyPI / Cargo / Maven / Go / NuGet)"),
     );
     frame.render_widget(table, area);
 }

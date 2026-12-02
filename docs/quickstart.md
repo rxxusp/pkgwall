@@ -86,7 +86,7 @@ registry = "sparse+http://127.0.0.1:8080/cargo/index/"
 ```yaml
 services:
   pkgwall:
-    image: ghcr.io/rxxusp/pkgwall:1.0.1
+    image: ghcr.io/rxxusp/pkgwall:1.1.0
     ports: ["8080:8080"]
 env:
   NPM_CONFIG_REGISTRY: http://127.0.0.1:8080/npm/
@@ -98,7 +98,7 @@ env:
 
 ```yaml
 services:
-  - name: ghcr.io/rxxusp/pkgwall:1.0.1
+  - name: ghcr.io/rxxusp/pkgwall:1.1.0
     alias: pkgwall
 variables:
   NPM_CONFIG_REGISTRY: "http://pkgwall:8080/npm/"

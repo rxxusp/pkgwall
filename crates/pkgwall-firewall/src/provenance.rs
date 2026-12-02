@@ -3,9 +3,12 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ed25519_dalek::pkcs8::DecodePublicKey as _;
 use ed25519_dalek::Verifier as _;
-use pkgwall_core::{Ecosystem, ProvenanceBundle, ProvenanceFormat, TrustedKeyConfig};
+use pkgwall_core::{
+    Ecosystem, ProvenanceBundle, ProvenanceFormat, ProvenancePolicy, TrustedKeyConfig,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use x509_parser::extensions::GeneralName;
 
 /// Shared scoped glob pattern matcher (`"<eco>:<glob>"` or `"<glob>"`).
 pub(crate) fn matches_scoped_pattern(
@@ -115,6 +118,7 @@ impl ParsedVerifyingKey {
                 let sig = p256::ecdsa::Signature::from_der(signature)
                     .or_else(|_| p256::ecdsa::Signature::from_slice(signature))
                     .map_err(|e| format!("invalid ECDSA P-256 signature encoding: {e}"))?;
+                let sig = sig.normalize_s();
                 vk.verify(message, &sig)
                     .map_err(|e| format!("ECDSA P-256 signature verification failed: {e}"))
             }
@@ -136,6 +140,324 @@ struct ExtractedBundle {
     embedded_cert_der: Option<Vec<u8>>,
     embedded_cert_pem: Option<String>,
     embedded_pub_pem: Option<String>,
+    cert_chain_der: Vec<Vec<u8>>,
+    has_rekor_entry: bool,
+}
+
+/// Verifies a provenance bundle using the full [`ProvenancePolicy`], supporting both
+/// static `trusted_public_keys` and Keyless Sigstore (Fulcio X.509 OIDC + Rekor).
+pub fn verify_provenance_with_policy(
+    bundle: &ProvenanceBundle,
+    policy: &ProvenancePolicy,
+    expected_digest: Option<&str>,
+    ecosystem: Ecosystem,
+    package_name: &str,
+) -> Result<(), String> {
+    let keyless_configured = !policy.trusted_root_certs_pem.is_empty()
+        || !policy.allowed_oidc_issuers.is_empty()
+        || !policy.allowed_identities.is_empty();
+
+    if policy.trusted_public_keys.is_empty() && !keyless_configured {
+        return Err(
+            "no trusted public keys or OIDC policies configured for provenance verification"
+                .to_string(),
+        );
+    }
+
+    if !policy.trusted_public_keys.is_empty() {
+        match verify_provenance(
+            bundle,
+            &policy.trusted_public_keys,
+            expected_digest,
+            ecosystem,
+            package_name,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if !keyless_configured => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    verify_keyless_sigstore(bundle, policy, expected_digest)
+}
+
+fn verify_keyless_sigstore(
+    bundle: &ProvenanceBundle,
+    policy: &ProvenancePolicy,
+    expected_digest: Option<&str>,
+) -> Result<(), String> {
+    let extracted = extract_bundle_material(bundle)?;
+    if extracted.signature.is_empty() {
+        return Err("provenance bundle contains an empty signature".to_string());
+    }
+    if policy.require_rekor_entry && !extracted.has_rekor_entry {
+        return Err("provenance bundle missing Rekor transparency log entry".to_string());
+    }
+
+    let leaf_der = if let Some(ref der) = extracted.embedded_cert_der {
+        der.clone()
+    } else if let Some(ref pem) = extracted.embedded_cert_pem {
+        let (_, parsed_pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
+            .map_err(|e| format!("invalid leaf X.509 PEM: {e}"))?;
+        parsed_pem.contents
+    } else if let Some(first) = extracted.cert_chain_der.first() {
+        first.clone()
+    } else {
+        return Err(
+            "keyless Sigstore verification requires an embedded X.509 signing certificate"
+                .to_string(),
+        );
+    };
+
+    let (_, leaf_cert) = x509_parser::parse_x509_certificate(&leaf_der)
+        .map_err(|e| format!("invalid leaf X.509 certificate DER: {e}"))?;
+
+    if !policy.trusted_root_certs_pem.is_empty() {
+        verify_cert_chain_against_roots(
+            &leaf_der,
+            &leaf_cert,
+            &extracted.cert_chain_der,
+            &policy.trusted_root_certs_pem,
+        )?;
+    }
+
+    if !policy.allowed_oidc_issuers.is_empty() {
+        let issuer = extract_fulcio_oidc_issuer(&leaf_cert)
+            .ok_or_else(|| "leaf Fulcio certificate missing OIDC issuer extension".to_string())?;
+        let issuer_ok = policy
+            .allowed_oidc_issuers
+            .iter()
+            .any(|pat| uri_wildcard_match(pat.trim(), &issuer));
+        if !issuer_ok {
+            return Err(format!(
+                "certificate OIDC issuer '{issuer}' is not in allowed_oidc_issuers"
+            ));
+        }
+    }
+
+    if !policy.allowed_identities.is_empty() {
+        let sans = extract_san_identities(&leaf_cert);
+        if sans.is_empty() {
+            return Err("leaf certificate missing SubjectAlternativeName identity".to_string());
+        }
+        let san_ok = sans.iter().any(|san| {
+            policy
+                .allowed_identities
+                .iter()
+                .any(|pat| uri_wildcard_match(pat.trim(), san))
+        });
+        if !san_ok {
+            return Err(format!(
+                "certificate identities {:?} do not match allowed_identities",
+                sans
+            ));
+        }
+    }
+
+    let leaf_vk =
+        ParsedVerifyingKey::from_spki_der(leaf_cert.tbs_certificate.subject_pki.raw, None)?;
+    let messages_to_try = build_signed_messages(bundle.format, &extracted);
+    if !messages_to_try
+        .iter()
+        .any(|msg| leaf_vk.verify(msg, &extracted.signature).is_ok())
+    {
+        return Err("keyless Fulcio certificate signature verification failed".to_string());
+    }
+
+    if let Some(expected) = expected_digest {
+        verify_subject_digest(
+            bundle.format,
+            &extracted.payload,
+            extracted.message_digest_sha256_hex.as_deref(),
+            expected,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn verify_cert_chain_against_roots(
+    leaf_der: &[u8],
+    leaf_cert: &x509_parser::certificate::X509Certificate<'_>,
+    chain_der: &[Vec<u8>],
+    roots_pem: &[String],
+) -> Result<(), String> {
+    let mut trusted_roots: Vec<Vec<u8>> = Vec::new();
+    for pem_str in roots_pem {
+        for pem_res in x509_parser::pem::Pem::iter_from_buffer(pem_str.as_bytes()) {
+            let pem = pem_res.map_err(|e| format!("invalid root CA PEM: {e}"))?;
+            trusted_roots.push(pem.contents);
+        }
+    }
+    if trusted_roots.is_empty() {
+        return Err("no valid root CA certificates in trusted_root_certs_pem".to_string());
+    }
+
+    // Parse optional intermediates from bundle chain (skipping leaf at index 0 if identical)
+    let mut intermediates: Vec<Vec<u8>> = Vec::new();
+    for der in chain_der {
+        if der.as_slice() != leaf_der {
+            intermediates.push(der.clone());
+        }
+    }
+
+    // Try direct signing by root first, then via one intermediate CA
+    for root_der in &trusted_roots {
+        let (_, root_cert) = x509_parser::parse_x509_certificate(root_der)
+            .map_err(|e| format!("invalid root CA DER: {e}"))?;
+        if let Ok(Some(bc)) = root_cert.basic_constraints() {
+            if !bc.value.ca {
+                continue;
+            }
+        }
+        if verify_cert_signed_by(leaf_cert, &root_cert).is_ok() {
+            return Ok(());
+        }
+        for inter_der in &intermediates {
+            if let Ok((_, inter_cert)) = x509_parser::parse_x509_certificate(inter_der) {
+                if inter_cert.is_ca()
+                    && verify_cert_signed_by(&inter_cert, &root_cert).is_ok()
+                    && verify_cert_signed_by(leaf_cert, &inter_cert).is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    Err("Fulcio certificate chain did not verify against trusted_root_certs_pem".to_string())
+}
+
+fn verify_cert_signed_by(
+    child: &x509_parser::certificate::X509Certificate<'_>,
+    issuer: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<(), String> {
+    if child.issuer() != issuer.subject() {
+        return Err("issuer DN mismatch".to_string());
+    }
+    let issuer_vk =
+        ParsedVerifyingKey::from_spki_der(issuer.tbs_certificate.subject_pki.raw, None)?;
+    issuer_vk.verify(
+        child.tbs_certificate.as_ref(),
+        child.signature_value.data.as_ref(),
+    )
+}
+
+fn extract_fulcio_oidc_issuer(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> Option<String> {
+    // Prefer Fulcio Issuer v2 (1.3.6.1.4.1.57264.1.8 - DER UTF8String) over v1 (1.3.6.1.4.1.57264.1.1)
+    for ext in cert.extensions() {
+        if ext.oid.to_id_string() == "1.3.6.1.4.1.57264.1.8" {
+            if let Some(s) = decode_der_utf8_string(ext.value) {
+                return Some(s);
+            }
+        }
+    }
+    for ext in cert.extensions() {
+        if ext.oid.to_id_string() == "1.3.6.1.4.1.57264.1.1" {
+            if let Ok(s) = std::str::from_utf8(ext.value) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_der_utf8_string(der: &[u8]) -> Option<String> {
+    if der.len() < 2 || der[0] != 0x0c {
+        return None;
+    }
+    let (len, offset) = if der[1] & 0x80 == 0 {
+        (der[1] as usize, 2)
+    } else {
+        let num_bytes = (der[1] & 0x7f) as usize;
+        if num_bytes == 0 || num_bytes > 4 || der.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &der[2..2 + num_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + num_bytes)
+    };
+    let end = offset.checked_add(len)?;
+    if end > der.len() {
+        return None;
+    }
+    std::str::from_utf8(&der[offset..end])
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// Matches URI/email identity patterns where `*` matches any sequence of characters
+/// (including `/` and leading `.` in `.github/workflows/...`) and `?` matches any single byte.
+fn uri_wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            while pi < p.len() && p[pi] == b'*' {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn extract_san_identities(cert: &x509_parser::certificate::X509Certificate<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+        for name in &san_ext.value.general_names {
+            match name {
+                GeneralName::URI(uri) => out.push((*uri).to_string()),
+                GeneralName::RFC822Name(email) => out.push((*email).to_string()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn build_signed_messages(format: ProvenanceFormat, extracted: &ExtractedBundle) -> Vec<Vec<u8>> {
+    if let Some(ref ptype) = extracted.dsse_payload_type {
+        vec![dsse_pae(ptype, &extracted.payload)]
+    } else if matches!(
+        format,
+        ProvenanceFormat::SigstoreBundle
+            | ProvenanceFormat::NpmAttestation
+            | ProvenanceFormat::PypiPep740
+    ) {
+        vec![
+            dsse_pae("application/vnd.in-toto+json", &extracted.payload),
+            extracted.payload.clone(),
+        ]
+    } else {
+        vec![
+            extracted.payload.clone(),
+            dsse_pae("application/vnd.in-toto+json", &extracted.payload),
+        ]
+    }
 }
 
 /// Cryptographically verifies a provenance bundle against configured trusted public keys
@@ -213,28 +535,7 @@ pub fn verify_provenance(
     }
 
     // Build candidate signed messages according to envelope type.
-    let messages_to_try: Vec<Vec<u8>> = if let Some(ref ptype) = extracted.dsse_payload_type {
-        // Explicit DSSE envelope / PEP 740 envelope: must verify DSSE PAE.
-        vec![dsse_pae(ptype, &extracted.payload)]
-    } else if matches!(
-        bundle.format,
-        ProvenanceFormat::SigstoreBundle
-            | ProvenanceFormat::NpmAttestation
-            | ProvenanceFormat::PypiPep740
-    ) {
-        // Direct payload+signature supplied on ProvenanceBundle without raw_json:
-        // accept DSSE PAE (standard in-toto) or direct payload signature.
-        vec![
-            dsse_pae("application/vnd.in-toto+json", &extracted.payload),
-            extracted.payload.clone(),
-        ]
-    } else {
-        // CosignSimple signs the raw payload bytes directly (or DSSE PAE if wrapped).
-        vec![
-            extracted.payload.clone(),
-            dsse_pae("application/vnd.in-toto+json", &extracted.payload),
-        ]
-    };
+    let messages_to_try = build_signed_messages(bundle.format, &extracted);
 
     let mut verified = false;
     'outer: for key in &candidate_trusted {
@@ -272,6 +573,11 @@ fn extract_bundle_material(bundle: &ProvenanceBundle) -> Result<ExtractedBundle,
         embedded_cert_der: None,
         embedded_cert_pem: bundle.cert_pem.clone(),
         embedded_pub_pem: bundle.public_key_pem.clone(),
+        cert_chain_der: Vec::new(),
+        has_rekor_entry: bundle
+            .rekor_log_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
     };
 
     let Some(ref raw_json) = bundle.raw_json else {
@@ -283,6 +589,30 @@ fn extract_bundle_material(bundle: &ProvenanceBundle) -> Result<ExtractedBundle,
 
     // npm attestations sometimes wrap the Sigstore bundle under `.bundle`
     let root = parsed.get("bundle").unwrap_or(&parsed);
+
+    if let Some(certs) = root
+        .pointer("/verificationMaterial/x509CertificateChain/certificates")
+        .and_then(Value::as_array)
+    {
+        for cert_obj in certs {
+            if let Some(raw_b64) = cert_obj.get("rawBytes").and_then(Value::as_str) {
+                if let Ok(der) = B64.decode(raw_b64.trim()) {
+                    out.cert_chain_der.push(der);
+                }
+            }
+        }
+    }
+    if root
+        .pointer("/verificationMaterial/tlogEntries")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        || root
+            .pointer("/verification_material/tlog_entries")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    {
+        out.has_rekor_entry = true;
+    }
 
     // Extract certificate from Sigstore verificationMaterial or PEP 740 verification_material
     if out.embedded_cert_der.is_none() && out.embedded_cert_pem.is_none() {

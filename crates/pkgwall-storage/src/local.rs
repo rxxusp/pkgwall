@@ -3,12 +3,16 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::StreamExt;
 use md5::Md5;
-use pkgwall_core::{BlobDigest, BlobMeta, BlobStore, ByteRange, ByteStream, PkgwallError, Result};
+use pkgwall_core::{
+    BlobDigest, BlobMeta, BlobStore, ByteRange, ByteStream, PkgwallError, Result, StagedHashes,
+};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -20,6 +24,7 @@ pub struct LocalBlobStore {
     root: PathBuf,
     tmp_dir: PathBuf,
     max_size_bytes: Option<u64>,
+    cached_bytes: Arc<RwLock<Option<u64>>>,
 }
 
 impl LocalBlobStore {
@@ -44,7 +49,22 @@ impl LocalBlobStore {
             root,
             tmp_dir,
             max_size_bytes,
+            cached_bytes: Arc::new(RwLock::new(None)),
         })
+    }
+
+    async fn adjust_cached_bytes_add(&self, delta: u64) {
+        let mut guard = self.cached_bytes.write().await;
+        if let Some(ref mut total) = *guard {
+            *total = total.saturating_add(delta);
+        }
+    }
+
+    async fn adjust_cached_bytes_sub(&self, delta: u64) {
+        let mut guard = self.cached_bytes.write().await;
+        if let Some(ref mut total) = *guard {
+            *total = total.saturating_sub(delta);
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -353,11 +373,15 @@ impl BlobStore for LocalBlobStore {
         };
 
         let dst_path = self.blob_path(&actual_digest);
+        let existed = tokio::fs::try_exists(&dst_path).await.unwrap_or(false);
         if let Err(e) = self.move_into_cas(&tmp_path, &dst_path).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(e);
         }
         self.write_meta_atomic(&meta).await?;
+        if !existed {
+            self.adjust_cached_bytes_add(meta.size).await;
+        }
         Ok(meta)
     }
 
@@ -399,40 +423,57 @@ impl BlobStore for LocalBlobStore {
         }
         drop(file);
 
-        let sha256_hex = hex::encode(h_sha256.finalize());
-        let sha1_hex = hex::encode(h_sha1.finalize());
-        let md5_hex = hex::encode(h_md5.finalize());
-        let sha512_hex = hex::encode(h_sha512.finalize());
-        let actual_digest = BlobDigest::from_hex(&sha256_hex)?;
+        let actual_digest = BlobDigest::from_hex(&hex::encode(h_sha256.finalize()))?;
+        let hashes = StagedHashes {
+            digest: actual_digest,
+            size,
+            sha1: hex::encode(h_sha1.finalize()),
+            md5: hex::encode(h_md5.finalize()),
+            sha512: hex::encode(h_sha512.finalize()),
+        };
+        self.commit_staged_file(temp_path, hashes, expected_digest)
+            .await
+    }
 
+    async fn commit_staged_file(
+        &self,
+        temp_path: &Path,
+        hashes: StagedHashes,
+        expected_digest: Option<&BlobDigest>,
+    ) -> Result<BlobMeta> {
         if let Some(expected) = expected_digest {
-            if &actual_digest != expected {
+            if &hashes.digest != expected {
                 let _ = tokio::fs::remove_file(temp_path).await;
                 return Err(PkgwallError::DigestMismatch {
                     expected: expected.prefixed(),
-                    actual: actual_digest.prefixed(),
+                    actual: hashes.digest.prefixed(),
                 });
             }
         }
 
         let meta = BlobMeta {
-            digest: actual_digest.clone(),
-            size,
-            sha1: Some(sha1_hex),
-            md5: Some(md5_hex),
-            sha512: Some(sha512_hex),
+            digest: hashes.digest.clone(),
+            size: hashes.size,
+            sha1: Some(hashes.sha1),
+            md5: Some(hashes.md5),
+            sha512: Some(hashes.sha512),
             created_at: Utc::now(),
         };
 
-        let dst_path = self.blob_path(&actual_digest);
+        let dst_path = self.blob_path(&hashes.digest);
+        let existed = tokio::fs::try_exists(&dst_path).await.unwrap_or(false);
         self.move_into_cas(temp_path, &dst_path).await?;
         self.write_meta_atomic(&meta).await?;
+        if !existed {
+            self.adjust_cached_bytes_add(meta.size).await;
+        }
         Ok(meta)
     }
 
     async fn delete(&self, digest: &BlobDigest) -> Result<bool> {
         let bpath = self.blob_path(digest);
         let mpath = self.meta_path(digest);
+        let prev_size = tokio::fs::metadata(&bpath).await.ok().map(|m| m.len());
         let existed = match tokio::fs::remove_file(&bpath).await {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -451,6 +492,11 @@ impl BlobStore for LocalBlobStore {
                     "failed deleting blob metadata {}: {e}",
                     mpath.display()
                 )));
+            }
+        }
+        if existed {
+            if let Some(sz) = prev_size {
+                self.adjust_cached_bytes_sub(sz).await;
             }
         }
         Ok(existed)
@@ -524,11 +570,18 @@ impl BlobStore for LocalBlobStore {
     }
 
     async fn total_bytes(&self) -> Result<u64> {
+        if let Some(cached) = *self.cached_bytes.read().await {
+            return Ok(cached);
+        }
+
         let cas_dir = self.root.join("sha256");
         let mut total: u64 = 0;
         let mut aa_dirs = match tokio::fs::read_dir(&cas_dir).await {
             Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.cached_bytes.write().await = Some(0);
+                return Ok(0);
+            }
             Err(e) => {
                 return Err(PkgwallError::Storage(format!(
                     "failed reading CAS dir {}: {e}",
@@ -585,6 +638,7 @@ impl BlobStore for LocalBlobStore {
                 }
             }
         }
+        *self.cached_bytes.write().await = Some(total);
         Ok(total)
     }
 
