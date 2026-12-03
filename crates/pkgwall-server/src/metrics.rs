@@ -1,11 +1,14 @@
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+#[cfg(not(target_os = "linux"))]
 use std::sync::OnceLock;
+#[cfg(not(target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 use crate::ServerState;
 
+#[cfg(not(target_os = "linux"))]
 const RSS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Returns the current process resident set size (RSS) in bytes using safe Rust.
